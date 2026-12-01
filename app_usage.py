@@ -62,12 +62,13 @@ def last_recorded_launches():
     return launches
 
 
-def installed_entries():
-    views = ((winreg.HKEY_CURRENT_USER, 0),
-             (winreg.HKEY_CURRENT_USER, winreg.KEY_WOW64_32KEY),
-             (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY),
-             (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY))
-    for hive, view in views:
+def installed_records():
+    """已安装软件登记：附上注册表位置，供卸载时按原始登记复核，不从页面取值。"""
+    views = ((winreg.HKEY_CURRENT_USER, 0, "HKCU"),
+             (winreg.HKEY_CURRENT_USER, winreg.KEY_WOW64_32KEY, "HKCU"),
+             (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY, "HKLM"),
+             (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY, "HKLM"))
+    for hive, view, label in views:
         try:
             key = winreg.OpenKey(hive, UNINSTALL, 0, winreg.KEY_READ | view)
             with key:
@@ -75,14 +76,20 @@ def installed_entries():
                     try:
                         with winreg.OpenKey(key, winreg.EnumKey(key, index)) as app:
                             values = dict(winreg.EnumValue(app, i)[:2] for i in range(winreg.QueryInfoKey(app)[1]))
+                            subkey = winreg.EnumKey(key, index)
                     except OSError:
                         continue
                     if (values.get("DisplayName")
                             and values.get("SystemComponent") not in (1, "1") and not values.get("ParentKeyName")
                             and not values.get("ReleaseType")):
-                        yield values
+                        yield {"values": values, "hive": label, "view": view, "subkey": subkey}
         except OSError:
             continue
+
+
+def installed_entries():
+    for record in installed_records():
+        yield record["values"]
 
 
 def usage_days(recorded, now):

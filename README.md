@@ -17,6 +17,7 @@
 - 真迁移：把大目录从紧张盘搬到空闲盘（自动避开系统盘），而不是只给建议；
 - 可主动清理：可搬迁项也能由你主动改为「直接清理」，需二次确认，默认不会选中；
 - 实测复核：执行后重新读取各盘可用空间，给出真实变化。
+- 环境大项分开看：游戏旧更新包（有文件证据才提示）、Docker 数据盘 / Windows 容器存储、WSL 发行版磁盘各自展示占用与依据，只给官方管理入口，不替你删除或重置。
 
 深度体检采用**全盘完整扫描**（不做时间截断，文件多的盘可能要几分钟），并**自动下钻**每个用户账户的 `AppData`、`Program Files`、`ProgramData` 和用户主目录，逐应用识别微信、QQ、WorkBuddy、Steam、浏览器、JetBrains、Docker 等 100 多种常见程序的可迁移数据与缓存目录，生成带"自动识别"标记的建议。页面顶部的 **"空间去哪了"占用构成**按系统与保留 / 应用与游戏 / 用户文档 / 应用缓存与临时 / 其他分类展示各占多少，直接回答"C 盘一百多 G 到底去哪了"。勾选迁移后，脚本会用 robocopy 真正把文件搬到目标盘并删除源文件；缓存类只提示用应用内清理，**绝不自动删除**。
 
@@ -40,7 +41,7 @@ python --version
 
 ### 第 2 步：解压技能包
 
-把 `disk-cleanup.zip` **直接解压到用户级 skills 目录**：
+把 `disk-space-checkup-cleanup-v1.5.4.zip` **直接解压到用户级 skills 目录**：
 
 ```
 %USERPROFILE%\.workbuddy\skills\
@@ -48,11 +49,11 @@ python --version
 
 （`%USERPROFILE%` 就是你的用户主目录，在资源管理器地址栏输入 `%USERPROFILE%\.workbuddy\skills` 回车可直达；如果 `skills` 文件夹不存在就新建一个。）
 
-压缩包里已经带了一层 `disk-cleanup\` 目录。解压完成后应该是这样：
+压缩包里已经带了一层 `disk-space-checkup-cleanup\` 目录。解压完成后应该是这样：
 
 ```
 %USERPROFILE%\.workbuddy\skills\
-  └─ disk-cleanup\
+  └─ disk-space-checkup-cleanup\
        ├─ SKILL.md
        ├─ README.md
        ├─ install.py
@@ -62,7 +63,7 @@ python --version
        └─ mcp.template.json
 ```
 
-也就是说，进入 `skills\disk-cleanup\` 后应该**直接看到上面这些文件**。如果你解压后变成了 `skills\disk-cleanup\disk-cleanup\...`，说明解压目标选错了，把内层的 `disk-cleanup` 文件夹内容移到上一层即可。
+也就是说，进入 `skills\disk-space-checkup-cleanup\` 后应该**直接看到上面这些文件**。如果你解压后变成了 `skills\disk-space-checkup-cleanup\disk-space-checkup-cleanup\...`，说明解压目标选错了，把内层的 `disk-space-checkup-cleanup` 文件夹内容移到上一层即可。
 
 ### 第 3 步：运行安装脚本
 
@@ -108,9 +109,13 @@ python install.py
 - 如果目录旁标了橙色"**迁移后需在应用设置里改存储位置**"（如游戏、微信等），搬完后**必须到该应用的设置里更改存储/安装位置**（例如 WeGame/Steam 的存储位置、微信的文件管理路径），否则应用可能找不到数据。
 - 单纯的下载、文档、视频等用户数据搬迁一般无需改设置。
 
-**提交后不用关页面**：交给 WorkBuddy 后工作台会继续在线，实时显示执行进度、刷新磁盘空间、列出本轮未处理项；等复核完成后，点右上角「结束本轮清理并生成报告」，才会把结果回传对话并交付成果图。
+**在工作台看剩余时间和提交状态**。新工作台有 4 小时提交时间，可在倒计时旁点「延长 2 小时」。提交后会依次显示「选择已保存」和「WorkBuddy 已领取」。若本地服务掉线，在原对话重新打开同一轮工作台，已提交的选择可以重新领取。
 
-**每轮结束自动生成横版成果报告**：`清理成果报告.svg`（1600×940）和同名 `.html`，固定包含五块——累计空出、本轮释放、各盘起始→当前、本轮回执、本轮未处理。报告保存在 `runs\<轮次>\` 下，同时复制一份到技能目录根目录，直接用浏览器打开或转发即可。累计口径以首次扫描记录的基线为准，换机器会重新建立基线。
+WorkBuddy 在右侧内置浏览器打开工作台。提交倒计时位于固定顶栏，掉线时会标注上次同步剩余时间。尚未提交可点「本轮不清理」结束。应用盘点分别展示 Windows 记录时间、运行中的匹配进程和未知状态，旧记录用于参考。用户级新记录保存在 `%USERPROFILE%\.workbuddy\disk-cleanup-data`。
+
+**分批处理，结束后交付一张报告**。每批复核完成后，在原对话或工作台选择「继续处理剩余项」或「结束本次任务」。继续时，下一张工作台只显示可以处理的剩余项。结束时，WorkBuddy 交付一张汇总所有批次的报告图。可用 `python -X utf8 cleanup.py demo` 创建三个虚拟选项，验证两批提交和报告交付。
+
+每次任务结束生成 SVG 和 HTML 报告。今日累计汇总同一数据目录、同一自然日内的清理前后实测差，跨午夜的一批计入复核当天。本次任务净变化和各批结果另行展示。
 
 ---
 
@@ -126,7 +131,7 @@ python install.py
 
 ## 四、卸载
 
-1. 删除 `%USERPROFILE%\.workbuddy\skills\disk-cleanup\` 整个文件夹。
+1. 删除 `%USERPROFILE%\.workbuddy\skills\disk-space-checkup-cleanup\` 整个文件夹。
 2. 编辑 `%USERPROFILE%\.workbuddy\mcp.json`，删掉 `mcpServers` 里的 `disk-cleanup-review` 一项（其他项保留）。
 3. 重启 WorkBuddy。
 

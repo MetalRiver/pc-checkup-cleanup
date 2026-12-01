@@ -27,9 +27,16 @@ small{color:var(--muted)}
 .capacity-bar span{display:block;height:100%;background:var(--blue);border-radius:inherit}
 .metric .gain,.positive{color:var(--green)}
 .negative,.impact{color:var(--amber)}
+.one-line{margin:4px 0 0;font-size:13px;line-height:1.5;color:var(--ink)}
+.consequence{margin:2px 0 0;font-size:12.5px;line-height:1.5;color:#5b6b84}
+.banner-tip{margin:6px 0 0;padding:8px 12px;border-radius:8px;background:#f1f8f4;color:#0f766e;font-size:12.5px}
+.detail .impact{margin:6px 0 0;font-size:12.5px}
 .auto-tag{display:inline-block;font-size:11px;padding:1px 7px;margin-right:6px;border-radius:999px;background:#eaf1fe;color:#2f6fdb;border:1px solid #cfe0fb}
 .app-tag{display:inline-block;font-size:11px;padding:1px 7px;margin:0 6px 4px 0;border-radius:999px;background:#fff3e6;color:#b26a00;border:1px solid #f3d9ac}
 /* 待你决定：分类切换 + 红色提醒点 */
+..composition-fold{margin:12px 0 4px}
+.composition-fold>summary{cursor:pointer;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--muted);font-size:13px}
+.composition-fold[open]>summary{margin-bottom:8px}
 .tab-label{position:relative;display:inline-flex;align-items:center;gap:5px}
 .alert-dot{position:absolute;top:-6px;right:-11px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#e5342b;color:#fff;font-size:11px;font-weight:700;line-height:18px;text-align:center;box-shadow:0 0 0 2px var(--bg);font-variant-numeric:tabular-nums}
 .alert-dot.pulse{animation:dotPulse 1.6s ease-in-out infinite}
@@ -38,6 +45,8 @@ small{color:var(--muted)}
 .cat-empty{padding:18px;text-align:center;color:var(--muted)}
 /* 统一筛选卡片：两组带序号标题的筛选行，左标签右按钮 */
 .filter-card{border:1px solid var(--line);border-radius:12px;background:var(--surface);padding:14px 16px;margin:12px 0}
+.freeing-card{border-color:var(--green, #2e7d32);background:var(--surface)}
+.freeing-total{font-size:20px;font-weight:600;color:var(--green, #2e7d32);margin:6px 0}
 .filter-row{display:flex;align-items:flex-start;gap:14px;padding:8px 0}
 .filter-row + .filter-row{border-top:1px dashed var(--line);margin-top:6px;padding-top:14px}
 .filter-label{flex:0 0 132px;padding-top:4px}
@@ -165,6 +174,21 @@ summary{width:fit-content;color:var(--blue);cursor:pointer;font-size:13px}
 .status-tag.protected{color:#993c1d;background:#faece7;border:1px solid #f5c4b3}
 .status-tag.observe{color:#5f5e5a;background:#f1efe8;border:1px solid #d3d1c7}
 .kids-hint{color:#8892a6;font-size:11.5px;margin-top:2px}
+.tree-box{margin-top:8px}
+.tree-box summary{cursor:pointer;color:#1d4ed8;font-size:12.5px;font-weight:600}
+.tree-body{margin-top:6px;border:1px solid rgba(148,163,184,.35);border-radius:8px;padding:6px 10px;background:rgba(248,250,252,.9)}
+.tree-line{display:flex;gap:10px;justify-content:space-between;align-items:baseline;font-size:12px;padding:3px 0;border-bottom:1px dashed rgba(148,163,184,.28)}
+.tree-line:last-child{border-bottom:none}
+.tree-line.d1{padding-left:20px}
+.tree-name{min-width:0;word-break:break-all;color:#1f2937}
+.tree-tag{font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(37,99,235,.12);color:#1d4ed8;margin-right:6px;font-weight:600}
+.tree-tag.file{background:rgba(100,116,139,.14);color:#475569}
+.tree-size{color:#475569;white-space:nowrap}
+.tree-part{color:#b45309;margin-left:6px}
+.explain-box{margin-top:6px;padding:7px 9px;background:#f7f8fb;border:1px solid #e3e7f0;border-radius:8px;font-size:12px;line-height:1.55;color:#333}
+.explain-box>div+div{margin-top:3px}
+.explain-box .k{display:inline-block;min-width:66px;color:#6b7488;font-weight:600}
+.status-tag.recent{color:#8a5a00;background:#fff4d6;border:1px solid #f0d494}
 .name-zh{display:block;font-size:12px;color:#5b6b82;margin-top:2px}
 .danger-tag{display:inline-block;font-size:11.5px;color:#a32d2d;background:#fcebeb;border:1px solid #f7c1c1;padding:2px 8px;border-radius:6px;margin-top:4px}
 .ai-line{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:3px}
@@ -372,9 +396,10 @@ function overlappingPairs() {
 }
 // 动作的统一叫法：筛选按钮、每条的下拉、卡片标签全部用这一套，避免两套词混淆。
 const ACTION_LABELS = {
-  migrate:'搬迁到空闲盘', recycle:'清空回收站', 'recycle-review':'清空回收站',
-  'app-clean':'应用内清理', uninstall:'卸载软件', system:'系统调整',
-  'read-space':'读取磁盘余量', skip:'本轮跳过', delete:'直接清理（永久删除）'
+  migrate:'搬到别的盘', recycle:'清空回收站', 'recycle-review':'清空回收站',
+  'app-clean':'打开应用存储管理', uninstall:'卸载（调用官方卸载程序）', system:'打开系统设置',
+  'read-space':'读取磁盘余量', skip:'本轮跳过', delete:'删掉（先进回收站）',
+  keep:'保留（本轮跳过）', review:'先看看里面是什么'
 };
 // 决策分类：按「用户当前决定」归类（不是 AI 原建议），改动作后筛选实时跟随。
 const CATEGORIES = [
@@ -382,12 +407,21 @@ const CATEGORIES = [
   {key:'clean',   label:'清理',   icon:ICON.broom, actions:['recycle','recycle-review','app-clean','delete']},
   {key:'system',  label:'系统调整',icon:ICON.gear,  actions:['system','read-space']},
   {key:'uninstall',label:'卸载',  icon:ICON.trash, actions:['uninstall']},
-  {key:'skip',    label:'已跳过', icon:ICON.x,     actions:['skip']},
+  {key:'skip',    label:'保留/跳过', icon:ICON.x,   actions:['skip','keep','review']},
 ];
 const categoryOf = action => (CATEGORIES.find(c => c.actions.includes(action)) || {key:'other'}).key;
 // 一条建议当前所属分类，以用户决定为准。
 const categoryOfProposal = p => categoryOf((decisions.get(p.id) || {}).action || p.recommendedAction || p.action);
 actionName = ACTION_LABELS;
+// 卸载的实际做法差别很大：能代跑、只能弹确认窗、还是只能在启动器里手动点。
+// 下拉里必须写实，不能让「调用官方卸载程序」这句话盖住手动项。
+function actLabel(p, a) {
+  if (a !== 'uninstall') return actionName[a] || a;
+  const m = ((p && p.uninstall) || {}).method;
+  if (m === 'manual') return '卸载（启动器里手动完成）';
+  if (m === 'steam') return '卸载（Steam 确认后完成）';
+  return '卸载（调用官方卸载程序）';
+}
 let activeCategory = 'all';
 let activeDisk = 'all';
 const selectedIds = new Set();
@@ -401,12 +435,19 @@ const proposalById = id => (run?.proposals || []).find(p => p.id === id);
 function allowedActions(p) {
   return p.allowedActions || [p.action, 'skip'];
 }
+// v1.5.9：卡片只显示一句结论；完整依据与影响收进折叠区。
+function oneLine(p) {
+  const text = String(p.summary || p.recommendation || '').replace(/\s+/g, ' ').trim();
+  const head = text.split(/[；。]/)[0];
+  return head.length > 76 ? head.slice(0, 76) + '…' : head;
+}
 function decisionOf(id) {
   const p = proposalById(id);
   if (!p) return {action: 'skip'};
   if (!decisions.has(id)) decisions.set(id, {
     action: p.recommendedAction || p.action,
-    targetDisk: p.recommendedTargetDisk || (p.targetDisks?.[0] || null)
+    targetDisk: p.recommendedTargetDisk || (p.targetDisks?.[0] || null),
+    disposition: 'recycle'
   });
   return decisions.get(id);
 }
@@ -523,14 +564,51 @@ function renderComposition() {
   const list = (Array.isArray(run.compositions) && run.compositions.length)
     ? run.compositions : [run.composition];
   const comps = list.filter(c => c && Array.isArray(c.categories) && c.categories.length);
-  slot.innerHTML = comps.map(compositionCard).join('');
+  // 默认折叠：窄屏下三个盘的构成图会占好几屏，把"待你决定"列表推得很远。
+  // 想看占用构成时展开即可，不影响决策。
+  slot.innerHTML = '<details class="composition-fold"><summary>空间去哪了 · '
+    + escape(comps.map(c => c.disk).join(' / ')) + ' 盘占用构成（点击展开）</summary>'
+    + comps.map(compositionCard).join('') + '</details>';
+}
+
+function explainHtml(row) {
+  const ex = row && row.explain ? row.explain : null;
+  if (!ex) return '';
+  const inside = Array.isArray(ex.inside) ? ex.inside : [];
+  const insideText = inside.map(item =>
+    escape(item.name) + ' ' + (item.partial ? '≥ ' : '') + size(item.bytes)
+    + (!item.partial && item.share ? '（' + Math.round(item.share * 100) + '%）' : '')
+  ).join('、');
+  const used = row.lastUsed || {};
+  return '<div class="explain-box">'
+    + (ex.what ? '<div><span class="k">是什么</span>' + escape(ex.what) + '</div>' : '')
+    + (insideText ? '<div><span class="k">里面</span>' + insideText + '</div>' : '')
+    + (ex.ifChange ? '<div><span class="k">动了会怎样</span>' + escape(ex.ifChange) + '</div>' : '')
+    + '<div><span class="k">多久没用</span>' + escape(used.text || '系统没有使用记录，无法判断') + '</div>'
+    + '</div>';
+}
+
+function treeHtml(row) {
+  const tree = (row && row.tree) || [];
+  if (!tree.length) return '';
+  const line = (item, depth) => '<div class="tree-line d' + depth + '">'
+    + '<span class="tree-name"><span class="tree-tag' + (item.dir ? '' : ' file') + '">'
+    + (item.dir ? '目录' : '文件') + '</span>' + escape(item.name)
+    + (item.partial ? '<small class="tree-part">未读完</small>' : '') + '</span>'
+    + '<span class="tree-size">' + (item.partial ? '≥ ' : '') + size(item.bytes)
+    + (!item.partial && item.share ? '（' + Math.round(item.share * 100) + '%）' : '') + '</span></div>';
+  const body = tree.map(item => line(item, 0)
+    + (Array.isArray(item.kids) ? item.kids.map(kid => line(kid, 1)).join('') : '')).join('');
+  return '<details class="tree-box"><summary>看里面（两层，含顶层文件）</summary>'
+    + '<div class="tree-body">' + body + '</div></details>';
 }
 
 function findings() {
   const query = get('search').value.trim().toLowerCase();
   const disk = get('disk').value;
   const found = run.found.filter(row => (!disk || row.disk === disk)
-    && (row.name + ' ' + row.path).toLowerCase().includes(query));
+    && ((row.name + ' ' + row.path + ' ' + ((row.explain || {}).what || '')
+      + ' ' + ((row.lastUsed || {}).text || '')).toLowerCase().includes(query)));
   // 发现项 → 它在决策清单里的建议（用于标注"能不能搬、搬到哪"）
   const proposalById = new Map((run.proposals || []).map(p => [p.id, p]));
   const renderRow = row => {
@@ -545,6 +623,7 @@ function findings() {
     const kids = row.childrenHint || [];
     const kidsHint = kids.length
       ? '<br><small class="kids-hint">内含：' + kids.map(escape).join('、') + (kids.length >= 5 ? ' …' : '') + '</small>' : '';
+    const explain = explainHtml(row);
     let statusTag;
     if (p && p.action === 'migrate') {
       statusTag = '<span class="status-tag can-move">可搬迁 → ' + escape(p.targetDisk || '待选') + ' 盘</span>';
@@ -560,8 +639,9 @@ function findings() {
     return '<div class="finding">'
       + '<div><span class="name">' + escape(row.name) + '</span> ' + purposeTag + nameZh
       + '<br><small>' + escape(row.path)
-      + '</small>' + kidsHint
+      + '</small>' + (explain || kidsHint)
       + (row.actionHint ? '<br><small>' + escape(row.actionHint) + '</small>' : '')
+      + treeHtml(row)
       + '</div><span class="number">' + (row.pending || row.errors ? '≥ ' : '') + size(row.bytes)
       + '</span><small>' + statusTag + ' · ' + escape(row.coverage) + (row.pending ? ' · 扫描未完成' : '')
       + (row.errors ? ' · 未读取 ' + row.errors + ' 处' : '')
@@ -570,7 +650,8 @@ function findings() {
   const sections = run.targets.map(target => {
     const items = found.filter(row => row.disk === target);
     if (!items.length) return '';
-    const visible = query ? items : items.slice(0, 8);
+    // 「全部发现」顾名思义要完整：不再默认截断到 8 项，避免用户以为只有这些。
+    const visible = items;
     const more = items.slice(visible.length);
     return '<div class="panel findings-card"><div class="findings-head"><h2>' + target
       + ' 盘占用</h2><small>' + items.length + ' 项</small></div>' + visible.map(renderRow).join('')
@@ -641,7 +722,7 @@ function renderDecisions() {
     + '<option value="selected">已勾选的项</option><option value="all">全部项目</option></select></label>'
     + '<label>设为动作 <select id="batch-action"><option value="">— 不改 —</option>'
     + '<option value="migrate">搬迁</option><option value="app-clean">应用内清理</option>'
-    + '<option value="skip">跳过</option></select></label>'
+    + '<option value="delete">直接清理（可还原）</option><option value="skip">跳过</option></select></label>'
     + '<label>搬迁目标盘 <select id="batch-disk"><option value="">— 不改 —</option>'
     + (() => {
         const disks = new Set();
@@ -660,8 +741,16 @@ function renderDecisions() {
     + '<div class="filter-hint"><b>筛选 ≠ 处理</b>：上面两行只改变"显示哪些项"，可以叠加（如「搬迁 + D 盘」）。'
     + '真正要处理哪些，只看下面每行的<b>勾选框</b>——勾选=处理，不勾=本轮跳过。改了某项的「你的决定」，它会自动归到新类别。</div>'
     + '</div>';
+  const freeing = run.proposals.filter(p => ['delete','recycle','recycle-review','app-clean','system','uninstall'].includes(p.recommendedAction || p.action));
+  const freeingBytes = freeing.reduce((sum, p) => sum + (Number.isFinite(p.estimate) ? p.estimate : 0), 0);
+  const freeingCard = '<div class="filter-card freeing-card">'
+    + '<div class="filter-label"><b>预计能腾出的空间</b><small>下面这些是清理项，处理后整机占用会减少；搬迁只是换位置，不算释放</small></div>'
+    + '<div class="freeing-total">约 ' + size(freeingBytes) + ' · 共 ' + freeing.length + ' 项</div>'
+    + '<div class="filter-hint">点上面「① 看哪类处理」里的<b>清理</b>，就能只看这些项；勾选即处理。注意：「直接清理」优先移入回收站，<b>清空回收站后才真正释放</b>；单项超过 5 GiB 或回收站不可用时直接永久删除。代码仓库和正在用的软件数据不在可删范围内。</div>'
+    + '</div>';
   get('decisions').innerHTML = '<p>共 <b>' + counts.all + '</b> 项待你决定。先用上面两步定位，再逐项勾选；AI 只是建议，最终按你的勾选和决定执行。</p>'
-    + filterCard + batchFold + '<div id="decision-rows"></div>';
+    + '<p class="banner-tip">不确定就选「保留（本轮跳过）」，这次会把这些文件原样留着。</p>'
+    + freeingCard + filterCard + batchFold + '<div id="decision-rows"></div>';
   paintDecisionRows(rows);
   get('decisions').querySelectorAll('[data-cat]').forEach(button => {
     button.addEventListener('click', () => {
@@ -692,6 +781,9 @@ function bindDecisionControls(rows) {
   }));
   get('decision-rows').querySelectorAll('[data-disk]').forEach(sel => sel.addEventListener('change', () => {
     setDecision(sel.dataset.disk, {targetDisk: sel.value});
+  }));
+  get('decision-rows').querySelectorAll('[data-disp]').forEach(sel => sel.addEventListener('change', () => {
+    setDecision(sel.dataset.disp, {disposition: sel.value});
   }));
   get('decision-rows').querySelectorAll('input[type=checkbox]').forEach(input => {
     input.addEventListener('change', () => {
@@ -756,22 +848,54 @@ function paintDecisionRows(rows) {
       const autoTag = p.auto ? '<span class="auto-tag">自动识别</span>' : '';
       const appTag = p.needAppReset
         ? '<div><span class="app-tag">迁移后需在应用设置里改存储位置</span></div>' : '';
-      // 用户选了"直接清理"时给出不可逆警示（默认不会出现，必须主动切换）
+      const containedTag = p.containedIn
+        ? '<div><span class="auto-tag">' + escape(p.containedIn) + '</span></div>' : '';
+      // 用户选了"直接清理"时给出可还原说明：默认先进回收站，超限才永久删除
       const deleteTag = dec.action === 'delete'
-        ? '<div><span class="danger-tag">将永久删除，不可恢复 · 提交时会再次确认</span></div>' : '';
+        ? '<div><span class="danger-tag">优先移入回收站（可还原，清空后才释放空间）· 超过 5 GiB 或回收站不可用时永久删除，并留清单 · 提交时会再次确认</span></div>' : '';
+      // 卸载：说清由谁执行、会不会弹窗、要不要管理员权限——不让人以为是在直接删目录
+      const plan = p.uninstall || {};
+      const uninstallTag = dec.action === 'uninstall' && plan.method
+        ? '<div><span class="danger-tag">调用官方卸载程序，不直接删目录 · '
+          + (plan.method === 'manual' ? '需要你在启动器里操作' : '提交时会再次确认') + '</span></div>' : '';
+      const planLine = dec.action === 'uninstall' && plan.method
+        ? '<p class="ai-why"><span>卸载方式</span>'
+          + escape(plan.method === 'manual'
+              ? '启动器托管：没有可代跑的卸载程序，只能给正确做法'
+              : plan.method === 'steam' ? '打开 Steam 的卸载确认窗口，需要你点一下'
+              : plan.silentAvailable ? '静默完成，不需要你操作'
+              : '打开官方卸载向导，需要你点确认')
+          + (plan.publisher ? ' · ' + escape(plan.publisher) : '')
+          + (plan.version ? ' · v' + escape(plan.version) : '')
+          + (plan.needsAdmin ? ' · 会请求管理员权限' : '') + '</p>' : '';
       const cat = CATEGORIES.find(c => c.key === categoryOfProposal(p));
       // AI 建议与你的决定分开显示：AI 原建议什么、你为什么改、为什么不在这里直接清，一屏说清。
       const aiAct = p.recommendedAction || p.action;
       const aiChanged = dec.action !== aiAct;
       const aiLine = '<div class="ai-line"><span class="ai-badge">AI 建议</span>'
-        + '<b class="ai-act">' + escape(actionName[aiAct] || aiAct) + '</b>' + autoTag
-        + (aiChanged ? '<span class="changed-tag">你已改为 ' + escape(actionName[dec.action] || dec.action) + '</span>' : '')
+        + '<b class="ai-act">' + escape(actLabel(p, aiAct)) + '</b>' + autoTag
+        + (aiChanged ? '<span class="changed-tag">你已改为 ' + escape(actLabel(p, dec.action)) + '</span>' : '')
         + '</div>';
       const whyLine = p.whyNotDirect
         ? '<p class="ai-why"><span>为什么不在这里直接清</span>' + escape(p.whyNotDirect) + '</p>' : '';
+      const containedLine = p.containedIn
+        ? '<p class="ai-why"><span>重复项说明</span>' + escape(p.containedIn) + '</p>' : '';
+      const evidenceLine = Array.isArray(p.evidence) && p.evidence.length
+        ? '<p class="ai-why"><span>判断依据</span>' + escape(p.evidence.join(' · ')) + '</p>' : '';
+      const dupLine = Array.isArray(p.duplicateHints) && p.duplicateHints.length
+        ? '<p class="ai-why"><span>内容查重</span>' + escape(p.duplicateHints.join('；')) + '</p>' : '';
+      const staleLevel = (rows.get(p.id) || {}).staleLevel;
+      const staleBadge = staleLevel === 'high' ? '【证据较强】'
+        : staleLevel === 'medium' ? '【需核实】' : staleLevel === 'low' ? '【证据不足】' : '';
+      const staleLine = Array.isArray(p.staleHints) && p.staleHints.length
+        ? '<p class="ai-why"><span>新旧对比</span>' + staleBadge + escape(p.staleHints.join('；')) + '</p>' : '';
+      const rowInfo = rows.get(p.id) || {};
+      const explainLine = explainHtml(rowInfo);
+      const recentLine = rowInfo.recent
+        ? '<p class="ai-why"><span>最近在用</span>有近期启动记录，本轮不建议动；确认不用了再处理。</p>' : '';
       // 动作下拉：仅在后端给定的白名单内可选
       const acts = allowedActions(p).map(a =>
-        '<option value="' + a + '"' + (a === dec.action ? ' selected' : '') + '>' + escape(actionName[a] || a) + '</option>').join('');
+        '<option value="' + a + '"' + (a === dec.action ? ' selected' : '') + '>' + escape(actLabel(p, a)) + '</option>').join('');
       const actionSel = '<div class="decision-controls"><label>你的决定 <select data-act="' + escape(p.id) + '"'
         + (locked ? ' disabled' : '') + '>' + acts + '</select></label>';
       // 目标盘下拉：仅 migrate 且白名单给出候选时显示
@@ -782,20 +906,51 @@ function paintDecisionRows(rows) {
         diskSel = '<label>搬到目标盘 <select data-disk="' + escape(p.id) + '"' + (locked ? ' disabled' : '')
           + '>' + opts + '</select></label>';
       }
+      let dispSel = '';
+      if (dec.action === 'delete' || dec.action === 'game-patch') {
+        const disp = dec.disposition || 'recycle';
+        dispSel = '<label>清理方式 <select data-disp="' + escape(p.id) + '"' + (locked ? ' disabled' : '') + '>'
+          + '<option value="recycle"' + (disp === 'recycle' ? ' selected' : '') + '>移入回收站（可还原）</option>'
+          + '<option value="permanent"' + (disp === 'permanent' ? ' selected' : '') + '>永久删除（不可恢复）</option>'
+          + '</select></label>';
+      }
+      // v1.6.0：文案随最终动作生成（服务端 texts 为唯一来源），预计收益也随动作变化。
+      const txtFor = act => {
+        const t = (p.texts || {})[act];
+        if (!t) return {summary: oneLine(p), consequence: '', effect: ''};
+        if (t.recycle || t.permanent) return t[dec.disposition === 'permanent' ? 'permanent' : 'recycle'];
+        return t;
+      };
+      const txt = txtFor(dec.action);
+      const noGain = ['keep', 'review', 'skip', 'app-clean', 'system', 'read-space'].includes(dec.action);
+      const effEstimate = noGain ? null : p.estimate;
+      const kids = (rowInfo.topChildren || []);
+      const kidsHtml = kids.length
+        ? '<p><b>里面占用最大的：</b>' + kids.map(c => escape(c.name) + '（' + size(c.bytes) + '）').join('、') + '</p>'
+        : '';
+      const inUseHtml = rowInfo.inUseHint
+        ? '<p class="negative">其中可能有正在使用的项目，删前请确认。</p>' : '';
+      const noteHtml = p.contentNote ? '<p>' + escape(p.contentNote) + '</p>' : '';
       return '<article class="row"><div class="decision-main"><div><div class="name">' + row.disk
         + ' 盘 · ' + escape(row.name) + '</div>'
         + (row.nameZh ? '<span class="name-zh">' + escape(row.nameZh) + '</span>' : '')
         + '<small>' + (row.pending || row.errors ? '已读取部分 ' : '当前记录 ') + size(row.bytes) + '</small></div>'
-        + '<div class="description">' + aiLine + whyLine + appTag + deleteTag + '<p>'
-        + escape(p.recommendation) + '</p><small class="impact">' + escape(p.impact) + '</small>'
+        + '<div class="description">' + aiLine
+        + '<p class="one-line">' + escape(txt.summary) + '</p>'
+        + (txt.consequence ? '<p class="consequence">' + escape(txt.consequence) + '</p>' : '')
         + (dec.action === 'app-clean' ? launchButton(p.id) : '') + '</div>'
-        + '<span class="number">' + size(p.estimate) + '</span>'
+        + '<span class="number">' + (effEstimate === null ? '—' : size(effEstimate)) + '</span>'
         + '<label class="checkbox"><input type="checkbox" value="' + escape(p.id) + '"'
         + (selectedIds.has(p.id) ? ' checked' : '') + (locked ? ' disabled' : '')
         + ' aria-label="选中 ' + row.disk + ' 盘 ' + escape(row.name) + '">选中</label></div>'
-        + (actionSel + diskSel + '</div>')
-        + '<details><summary>查看路径与处理方式</summary><div class="detail"><p>' + escape(row.path)
-        + '</p>' + (p.target ? '<p>' + escape(p.target) + '</p>' : '') + preview + '</div></details></article>';
+        + (actionSel + diskSel + dispSel + '</div>')
+        + '<details><summary>查看依据与影响</summary><div class="detail">'
+        + kidsHtml + inUseHtml + noteHtml
+        + explainLine + whyLine + containedLine + evidenceLine + dupLine + staleLine + recentLine
+        + appTag + containedTag + deleteTag + uninstallTag + planLine
+        + (p.impact ? '<p class="impact">' + escape(p.impact) + '</p>' : '')
+        + '<p>' + escape(row.path) + '</p>' + (p.target ? '<p>' + escape(p.target) + '</p>' : '')
+        + preview + treeHtml(row) + '</div></details></article>';
     }).join('') + '</div>';
 }
 
@@ -860,12 +1015,20 @@ function showRemaining(data) {
     get('decisions').appendChild(box);
   }
   const rows = new Map((run.found || []).map(r => [r.id, r]));
+  const lines = [];
+  const containers = [];
+  list.forEach(p => {
+    const row = rows.get(p.id);
+    if (row && row.kind === 'container-store') { containers.push(row); return; }
+    lines.push('<li>' + escape(row?.name || p.name) + (row ? '（' + row.disk + ' 盘）' : '') + '</li>');
+  });
+  if (containers.length) {
+    lines.push('<li>容器存储（' + containers.length + ' 项，只给管理入口）：'
+      + containers.map(r => escape(r.name)).join('、') + '</li>');
+  }
   box.innerHTML = '<b>可在下一批继续处理 ' + list.length + ' 项</b>'
     + '<div style="margin-top:4px">这些项目本轮未勾选或已跳过，保留到下一轮处理。</div>'
-    + '<ul>' + list.map(p => {
-        const row = rows.get(p.id);
-        return '<li>' + escape(row?.name || p.name) + (row ? '（' + row.disk + ' 盘）' : '') + '</li>';
-      }).join('') + '</ul>';
+    + '<ul>' + lines.join('') + '</ul>';
 }
 
 function updateVolumes(data) {
@@ -1085,7 +1248,34 @@ async function submitSelection() {
     get('export-status').textContent = '已阻止提交：存在重叠目标。';
     return;
   }
-  // 有"直接清理（永久删除）"时，必须二次确认——不可逆操作，绝不清描淡写。
+  // 提交前先把选中项摊开给用户看：做什么、动哪里、腾多少、有什么风险。
+  const rowsById = new Map((run.found || []).map(r => [r.id, r]));
+  const previewDetail = ids.map(id => {
+    const p = proposalById(id) || {};
+    const d = decisionOf(id);
+    const row = rowsById.get(id) || {};
+    const act = d.action === 'migrate'
+      ? '搬迁到 ' + (d.targetDisk || p.targetDisk || '?') + ' 盘'
+      : actLabel(p, d.action);
+    const flags = [];
+    if (p.needAppReset) flags.push('需在应用设置里改存储位置');
+    if (Array.isArray(p.duplicateHints) && p.duplicateHints.length) flags.push('内容疑似重复，需核实');
+    if (d.action === 'delete') flags.push('清理：优先回收站，可还原');
+    if (d.action === 'uninstall') flags.push('卸载：调用官方卸载程序');
+    return (row.disk || '') + ' 盘 · ' + (row.name || '') + '（' + size(p.estimate) + '） · ' + act
+      + (flags.length ? ' · ⚠ ' + flags.join('；') : '');
+  });
+  const previewShown = previewDetail.slice(0, 12);
+  if (previewDetail.length > 12) previewShown.push('另有 ' + (previewDetail.length - 12) + ' 项，可在列表中逐项查看');
+  const previewTotal = ids.reduce((sum, id) => sum + ((proposalById(id) || {}).estimate || 0), 0);
+  const okPreview = await confirmDialog('ok', '提交前请再看一眼',
+    '本轮将处理 ' + ids.length + ' 项，预计涉及 ' + size(previewTotal) + '。以下是将要执行的清单：',
+    previewShown, '确认，交给 WorkBuddy', '返回修改');
+  if (!okPreview) {
+    get('export-status').textContent = '已取消提交：你返回修改了选择。';
+    return;
+  }
+  // 有"直接清理（可还原）"时，必须二次确认——可能永久删除，绝不清描淡写。
   const deletable = ids.map(id => ({id, d: decisionOf(id), p: proposalById(id)}))
     .filter(x => x.d.action === 'delete');
   if (deletable.length) {
@@ -1095,11 +1285,35 @@ async function submitSelection() {
       return (row.disk || '') + ' 盘 · ' + (row.name || '') + '（' + (row.path || '') + '）';
     });
     if (deletable.length > 6) detail.push('另有 ' + (deletable.length - 6) + ' 项未列出');
-    const okDelete = await confirmDialog('warn', '确认永久删除这些目录？',
-      '共 ' + deletable.length + ' 项、约 ' + size(total) + '。删除后无法恢复，不进回收站，也不会先备份。',
-      detail, '确认永久删除', '取消');
+    const okDelete = await confirmDialog('warn', '确认清理这些目录？',
+      '共 ' + deletable.length + ' 项、约 ' + size(total) + '。优先移入回收站，可在回收站按原位置还原，清空回收站后才真正释放空间；单项超过 5 GiB 或回收站不可用时直接永久删除（立即释放），并自动留存删除清单（含顶层文件列表）和审计日志。',
+      detail, '确认清理', '取消');
     if (!okDelete) {
-      get('export-status').textContent = '已取消提交：你取消了永久删除确认。';
+      get('export-status').textContent = '已取消提交：你取消了清理确认。';
+      return;
+    }
+  }
+  // 卸载：由 WorkBuddy 调用官方卸载程序，不是删目录，但同样要用户明确点头。
+  const uninstallable = ids.map(id => ({id, d: decisionOf(id), p: proposalById(id)}))
+    .filter(x => x.d.action === 'uninstall');
+  if (uninstallable.length) {
+    const detail = uninstallable.slice(0, 8).map(x => {
+      const row = (run.found || []).find(r => r.id === x.id) || {};
+      const plan = (x.p && x.p.uninstall) || {};
+      const how = plan.method === 'manual' ? '手动（启动器托管）'
+        : plan.method === 'steam' ? 'Steam 卸载确认'
+        : plan.silentAvailable ? '静默完成' : '打开卸载向导';
+      return (row.disk || '') + ' 盘 · ' + (row.name || '')
+        + (plan.publisher ? '（' + plan.publisher + '）' : '') + ' · ' + how;
+    });
+    if (uninstallable.length > 8) detail.push('另有 ' + (uninstallable.length - 8) + ' 项未列出');
+    const okUninstall = await confirmDialog('warn', '确认由我代你卸载这些软件？',
+      '共 ' + uninstallable.length + ' 项。我会调用每款软件自己登记的卸载程序——和你在 Windows 设置里点“卸载”是同一条，不会直接删目录。'
+      + '静默项无需你操作；需要向导的会弹窗，请你点确认（可能弹管理员授权）。卸载后我会核对注册表和安装目录，再逐项回报。'
+      + '你的文档、存档和应用配置不会被删。',
+      detail, '确认卸载', '取消');
+    if (!okUninstall) {
+      get('export-status').textContent = '已取消提交：你取消了卸载确认。';
       return;
     }
   }
@@ -1108,7 +1322,11 @@ async function submitSelection() {
     const d = decisionOf(id);
     const item = {id, action: d.action};
     if (d.action === 'migrate' && d.targetDisk) item.targetDisk = d.targetDisk;
-    if (d.action === 'delete') item.confirmDelete = true;
+    if (d.action === 'delete' || d.action === 'game-patch') {
+      item.confirmDelete = true;
+      item.disposition = d.disposition || 'recycle';
+    }
+    if (d.action === 'uninstall') item.confirmUninstall = true;
     return item;
   });
   const payload = JSON.stringify({runId:run.runId, revision:run.revision, ids, decisions});
@@ -1266,7 +1484,9 @@ if (!run) {
     if (button) tab(button.dataset.tab);
   });
   if (run.mode === 'scan') document.querySelector('[data-tab="decisions"]').hidden = true;
-  tab(run.deep || run.mode === 'basic' ? 'results' : run.mode === 'scan' ? 'findings' : 'decisions');
+  // 复核阶段默认打开"待你决定"：深度清理的用户要的是勾选清理项，
+  // 过去默认停在"执行记录"，导致所有建议都藏在标签后面看不到。
+  tab(run.mode === 'basic' ? 'results' : run.mode === 'scan' ? 'findings' : 'decisions');
 }
 </script>
 </body>

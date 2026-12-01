@@ -47,6 +47,9 @@ ACTIONS = {
     "migrate": "迁移到已核实的目标位置",
     "app-clean": "用应用的存储管理处理",
     "system": "打开相关 Windows 设置",
+    # v1.6.0：应用数据默认保留；先查看再决定。
+    "keep": "保留（本轮跳过）",
+    "review": "建议先查看内容",
 }
 
 
@@ -109,6 +112,132 @@ def ordinary_path(path):
     for part in (*reversed(path.parents), path):
         if is_link(part.lstat()):
             raise OSError(f"路径含重解析点：{part}")
+
+
+# ---- 清理的兜底：优先回收站 + 删除清单 + 审计日志 ----
+
+FO_DELETE = 3
+FOF_SILENT = 0x0004
+FOF_NOCONFIRMATION = 0x0010
+FOF_ALLOWUNDO = 0x0040
+FOF_NOCONFIRMMKDIR = 0x0200
+FOF_NOERRORUI = 0x0400
+
+# 超过这个体积不走回收站：回收站装不下时 Windows 会改为永久删除，
+# 与其让系统悄悄换语义，不如我们主动永久删除并留下完整清单。
+RECYCLE_MAX_BYTES = 5 * 1024 ** 3
+MANIFEST_CHILD_LIMIT = 200
+# v1.5.8：Windows 回收站对超长路径不可靠；超过该长度只做诊断，不擅自换成永久删除。
+RECYCLE_PATH_LIMIT = 240
+# v1.5.8：能力开关。任一置 False 即退回旧行为，便于灰度与回滚。
+ENABLE_GAME_PATCH = True      # 游戏旧补丁：识别 + 受控清理（需样本验收）
+ENABLE_CONTAINER_STORES = True  # Docker / Windows 容器 / WSL 存储盘点
+ENABLE_CONTAINER_RESET = False  # 容器重置：默认关闭，仅在有已验证非交互入口时打开
+ENABLE_APP_CONTENT = True     # v1.6.0：应用数据内容分级 + 下载目录细分
+
+
+class SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT),
+                ("pFrom", wintypes.LPCWSTR), ("pTo", wintypes.LPCWSTR),
+                ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+
+def move_to_recycle_bin(path):
+    """把整个目录移入回收站（可在资源管理器按原位置还原）。
+
+    只在路径不超长时尝试；任何失败都返回 False，由调用方降级为
+    "永久删除 + 删除清单"，不会因为回收站不可用就静默跳过清理。
+    """
+    if os.name != "nt":
+        return False
+    source = str(Path(path).resolve())
+    if not source or len(source) >= 259:
+        return False
+    buffer = ctypes.create_unicode_buffer(len(source) + 2)
+    buffer.value = source
+    operation = SHFILEOPSTRUCTW()
+    operation.wFunc = FO_DELETE
+    operation.pFrom = ctypes.cast(buffer, wintypes.LPCWSTR)
+    operation.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+                        | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR)
+    try:
+        code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))
+    except (OSError, AttributeError):
+        return False
+    return code == 0 and not operation.fAnyOperationsAborted and not Path(source).exists()
+
+
+def _safe_slug(text, limit=48):
+    slug = re.sub(r'[\\/:*?"<>|\s]+', "_", str(text or "")).strip("._")
+    return slug[:limit] or "item"
+
+
+def _top_level_listing(path):
+    """记录待删目录的顶层内容，作为"到底删了什么"的最小可追溯凭据。"""
+    children, total, truncated = [], 0, False
+    try:
+        with os.scandir(path) as entries:
+            for index, entry in enumerate(entries):
+                if index >= MANIFEST_CHILD_LIMIT:
+                    truncated = True
+                    break
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError as exc:
+                    children.append({"name": entry.name, "error": str(exc)})
+                    continue
+                is_dir = stat.S_ISDIR(info.st_mode)
+                size = 0 if is_dir else info.st_size
+                total += size
+                children.append({
+                    "name": entry.name, "type": "dir" if is_dir else "file", "bytes": size,
+                    "mtime": datetime.fromtimestamp(info.st_mtime).isoformat(timespec="seconds"),
+                })
+    except OSError as exc:
+        children.append({"error": str(exc)})
+    return children, total, truncated
+
+
+def prepare_delete_manifest(run_dir, state, row, note=""):
+    """删除前先把清单落盘：即使中途崩溃或事后有疑问，也能查到删了哪些内容。"""
+    path = str(row.get("path") or "")
+    children, total, truncated = _top_level_listing(path) if path else ([], 0, False)
+    record = {
+        "time": timestamp(), "runId": state.get("runId"),
+        "path": path, "name": row.get("name"), "bytes": row.get("bytes") or 0,
+        "topLevelCount": len(children), "topLevelBytes": total, "truncated": truncated,
+        "children": children,
+        "evidence": {"purpose": row.get("purpose"), "staleLevel": row.get("staleLevel"),
+                     "oldVersion": bool(row.get("oldVersion")), "note": str(note)[:500]},
+        "execution": {"phase": "prepared"},
+    }
+    folder = Path(run_dir) / "delete-manifests"
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest = folder / (f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-"
+                         f"{_safe_slug(Path(path).name)}.json")
+    dump(manifest, record)
+    return manifest
+
+
+def finish_delete_manifest(manifest, method, result, note=""):
+    """补齐执行结果，并追加一行审计日志（跨轮次可查，失败不影响清理本身）。"""
+    try:
+        record = load(manifest)
+    except (OSError, ValueError):
+        return
+    record["execution"] = {"phase": "done", "method": method, "result": result,
+                           "note": str(note)[:500], "time": timestamp()}
+    try:
+        dump(manifest, record)
+        audit = storage_root() / "audit"
+        audit.mkdir(parents=True, exist_ok=True)
+        line = {key: record.get(key) for key in ("time", "runId", "path", "bytes")}
+        line.update({"method": method, "result": result, "manifest": str(manifest)})
+        with (audit / "deletions.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def walk_files(root):
@@ -518,7 +647,7 @@ NAME_GLOSSARY = {
     "microsoft": "微软（Office/Edge/VS 等微软软件的数据）",
     "nvidia": "NVIDIA 显卡驱动与缓存",
     "tencent": "腾讯（QQ/微信/游戏等数据）",
-    "steam": "Steam 游戏平台（游戏本体与存档）",
+    "steam": "Steam 客户端（游戏平台；游戏本体在 steamapps 里，单独计算）",
     "epic games": "Epic 游戏平台",
     "doubao": "豆包（字节跳动 AI 助手）",
     "kingsoft": "金山（WPS 等办公软件）",
@@ -808,7 +937,15 @@ CACHE_HINTS = {
     "npm-cache": "npm 缓存", "_cacache": "npm 缓存", "pip-cache": "pip 缓存",
     "__pycache__": "Python 缓存", "thumbcache": "缩略图缓存", "derivatedata": "派生数据",
     "gpu cache": "GPU 缓存", "cache2": "浏览器磁盘缓存",
+    # v1.5.8：按"所属应用 + 路径结构"补充的有证据缓存（只在应用数据区生效）。
+    "dxcache": "DirectX 着色器缓存", "glcache": "OpenGL 着色器缓存",
+    "uv-cache": "uv 包缓存", "uvcache": "uv 包缓存",
 }
+# v1.5.8：子串匹配的缓存目录名（更新器下载残留等），必须同时位于应用数据区。
+CACHE_TOKENS = ("-updater", "updater-", "update_download", "update download")
+# 这些名字太通用，只在"应用数据区 + 无项目特征"时才认定为缓存，避免把用户自建项目当成缓存。
+CACHE_RISKY_NAMES = {"uv", "electron", "browsers", "cache"}
+PROJECT_MARKERS = ("package.json", ".git", "pyproject.toml", "Cargo.toml", "go.mod")
 # 用户主目录下需重点下钻的应用数据目录（这些通常不在 AppData 内）。
 USER_APP_DIRS = ("wechat files", "xwechat_files", "tencent files", "downloads",
                  "documents", "desktop", "pictures", "videos", "music", "onedrive",
@@ -916,8 +1053,22 @@ def deep_inspect_topdirs(state, seconds):
             # 系统保留目录、标准用户目录、回收站等交给原有逻辑，不重复处理
             # "users"/"programdata" 等系统容器也不应作为可搬迁/可清理项
             skip_tops = SYSTEM_TOP | USER_DIRS | {"$recycle.bin", "users", "programdata"}
-            if top in skip_tops or row.get("discovered") or managed_path(row["path"]):
+            if top in skip_tops or managed_path(row["path"]):
                 continue
+            # 下钻发现的大目录过去一律跳过，导致 某个项目盘下的 71G/34G/26G 等
+            # 大目录既不显示也不可处理。这里改为纳入候选：只要祖先没有被整体
+            # 作为可处理项（迁移/删除），就给这一层目录生成建议。
+            if row.get("discovered"):
+                path_lower = str(row.get("path") or "").rstrip("\\").casefold()
+                actionable_paths = set()
+                for candidate in state["found"]:
+                    if candidate.get("kind") != "migrate-user":
+                        continue
+                    parent_path = str(candidate.get("path") or "").rstrip("\\").casefold()
+                    if parent_path and parent_path != path_lower:
+                        actionable_paths.add(parent_path)
+                if any(path_lower.startswith(other + "\\") for other in actionable_paths):
+                    continue
             # 已经被识别为应用/用户/缓存并生成建议的，不重复
             if any(p["id"] == row["id"] for p in state["proposals"]):
                 continue
@@ -938,7 +1089,10 @@ def deep_inspect_topdirs(state, seconds):
                 ws = _os.environ.get("DISK_CLEANUP_WORKSPACE", "")
                 if ws:
                     bases.append(Path(ws).resolve())
-                in_use = any(src == base or src in base.parents for base in bases)
+                # 只有"这个目录本身就是工作区/脚本所在处"才算在用；
+                # 过去用 src in base.parents 会把整个祖先盘都算成在用，
+                # 导致 某个项目盘下 71G 的独立软件目录也被误挡。
+                in_use = any(src == base for base in bases)
             except OSError:
                 in_use = False
             row["inUse"] = in_use
@@ -957,17 +1111,32 @@ def deep_inspect_topdirs(state, seconds):
                 impact = ("这是" + label + "。搬迁保留完整目录结构与路径名。"
                           + ("注意：该目录包含当前正在使用的工作区或工具自身，搬迁前必须先在应用内把工作区/存储位置切走，"
                              "否则会搬走正在运行的会话导致工具异常。" if in_use else "")
-                          + "搬迁后须到该应用的设置里改存储位置或重新指定目录，否则应用可能找不到数据。")
+                          + "若目录内含应用数据，搬迁后请到该应用设置里重新指定路径；纯用户数据通常无需改动。")
                 state["proposals"].append({
                     "id": rid, "action": "migrate", "estimate": size, "auto": True,
                     "recommendation": rec, "impact": impact,
                     "target": f"目标位置：{dst}（{target['disk']} 盘当前可用 {target['free']/1024**3:.1f} GiB）",
                     "targetPath": dst, "sourceDisk": disk, "targetDisk": target["disk"],
-                    "needAppReset": True,
+                    "needAppReset": False,
                 })
             else:
-                row["kind"] = "observe"
-                row["actionHint"] = "当前没有足够空间承接整个目录，可先下钻查看可单独处理的文件。"
+                # 大目录搬不动（没有足够空间的承接盘）时过去直接标 observe，
+                # 用户根本看不到这个选项。这里改为生成一条"直接清理"建议，
+                # 并如实说明无法搬迁的原因；是否删除由用户决定。
+                row["kind"] = "migrate-user"
+                row["kindName"] = label
+                reason = (f"该目录 {size/1024**3:.1f} GiB，其他盘可用空间不足，无法整体搬迁。"
+                          "若确认不再需要，可直接清理真正腾出空间；删前请核对内容。")
+                if _may_delete(row):
+                    state["proposals"].append({
+                        "id": rid, "action": "delete", "estimate": size, "auto": True,
+                        "recommendation": f"直接清理 {row['name']}（{size/1024**3:.1f} GiB），真正腾出 {disk} 盘空间。",
+                        "impact": reason, "targetDisks": [], "needAppReset": False,
+                    })
+                    row["actionHint"] = reason
+                else:
+                    row["kind"] = "observe"
+                    row["actionHint"] = reason + "（该目录受保护，不支持直接清理。）"
         notes.append(f"{disk} 盘：已对顶层大目录做用途识别。")
     return notes
 
@@ -1018,11 +1187,25 @@ def classify_path(path):
         return "system", ""
     # 缓存：仅识别应用数据区内部的缓存子目录，避免误判系统 Temp 根。
     in_appdata = any(seg in ("appdata", "programdata", ".cache") for seg in parts)
-    if tail in CACHE_HINTS or (in_appdata and any(seg in CACHE_HINTS for seg in parts)):
-        cache_name = CACHE_HINTS.get(tail) or next(
-            (v for seg in parts for k, v in CACHE_HINTS.items() if seg == k), "应用缓存")
+    matched = CACHE_HINTS.get(tail)
+    if not matched and in_appdata:
+        # 只认"紧邻父目录"是缓存目录，避免祖先命中把整棵子树都标成缓存。
+        if len(parts) >= 2 and parts[-2] in CACHE_HINTS:
+            matched = CACHE_HINTS[parts[-2]]
+        elif any(token in tail for token in CACHE_TOKENS):
+            matched = "更新下载残留"
+    if matched and tail in CACHE_RISKY_NAMES:
+        # uv / electron / browsers / cache 这类通用名：必须位于应用数据区，
+        # 且自身不是用户自建项目（有 package.json/.git 等特征）。
+        try:
+            if (not in_appdata
+                    or any((Path(path) / marker).exists() for marker in PROJECT_MARKERS)):
+                matched = None
+        except OSError:
+            matched = None
+    if matched:
         owner = match_app(" ".join(parts))
-        return "cache", f"{owner + ' · ' if owner else ''}{cache_name}"
+        return "cache", f"{owner + ' · ' if owner else ''}{matched}"
     if managed_path(path):
         return "app-data", match_app(" ".join(parts))
     app = match_app(" ".join(parts))
@@ -1093,6 +1276,30 @@ def _migration_target(state, source, path):
         return None, None
 
 
+def _can_delete_manual(row):
+    """是否允许用户手动选择清理：在 _can_delete 的硬边界之外，
+    只额外放开"证据较强（staleLevel=high）的旧项目副本"。
+
+    medium（测试/日志/备份，与主线内容不同）和 low（证据不足）都不放开，
+    只能搬迁或保留；系统目录、软件安装目录、笔记库/总库始终不开放。"""
+    if _can_delete(row):
+        return True
+    if not row or not can_migrate(row) or row.get("kind") != "migrate-user":
+        return False
+    purpose = str(row.get("purpose") or "")
+    is_old_project = bool(re.search(r"Git|工作区|项目", purpose))
+    return is_old_project and row.get("staleLevel") == "high"
+
+
+def _may_delete(row):
+    """删除权限的唯一判据。
+
+    生成动作白名单、校验用户决策、执行删除这三个位置必须都调用它；
+    只要有一处仍写 _can_delete，就会出现"页面能选、提交被拒"或反过来的权限漂移。
+    """
+    return _can_delete(row) or _can_delete_manual(row)
+
+
 def _can_delete(row):
     """该条目是否允许"直接清理（永久删除）"。
 
@@ -1101,6 +1308,10 @@ def _can_delete(row):
     """
     if not row or not can_migrate(row):
         return False
+    # v1.5.8：游戏旧补丁是唯一在"软件安装目录"内开放的清理对象。
+    # 必须放在 kind 前置判断之前，否则 game-patch 永远到不了这里。
+    if row.get("kind") == "game-patch":
+        return bool(ENABLE_GAME_PATCH) and game_patch_still_valid(row)
     if row.get("kind") not in ("migrate-app", "migrate-user"):
         return False
     if re.search(r"Git|工作区|项目|笔记库|总库|虚拟环境", row.get("purpose") or ""):
@@ -1108,7 +1319,7 @@ def _can_delete(row):
     path = str(row.get("path") or "").rstrip("\\")
     if not path:
         return False
-    # 不允许删盘根本身；盘根下的目录（含 D:\某目录 这种 2 段）是合法对象，
+    # 不允许删盘根本身；盘根下的目录（含 盘根下的目录 这种 2 段）是合法对象，
     # 但盘根下的系统级容器会在下面按名字再排除。
     parts = [p for p in path.replace("/", "\\").split("\\") if p]
     if len(parts) < 2:
@@ -1141,16 +1352,174 @@ def _can_delete(row):
     return True
 
 
+SOFTWARE_NAME_HINTS = (
+    "wechat", "weixin", "微信", "qq", "chrome", "edge", "browser",
+    "baidu", "netdisk", "网盘", "doubao", "豆包", "trae", "workbuddy",
+    "secrets", "密钥", "token", "studio", "drive", "cloud",
+    "cache", "venv", "node_modules", "sdk", "tool", "工具",
+    "sd-webui", "catpaw", "quark", "moon",
+)
+
+
+def looks_like_software_data(row):
+    """名字含软件/缓存/环境特征时，不作为默认永久删除对象。"""
+    name = str(row.get("name") or "").casefold()
+    return any(word in name for word in SOFTWARE_NAME_HINTS)
+
+
+def _proposal_summary(p, row, action):
+    """v1.5.9：卡片上的一行结论；完整依据与影响在页面折叠区展示。"""
+    name = str((row or {}).get("name") or "").strip() or "该项"
+    size_gb = (p.get("estimate") or 0) / 1024 ** 3
+    if action == "migrate":
+        return f"搬到其它盘（{size_gb:.2f} GiB），搬完需在应用里改存储位置"
+    if action == "delete":
+        return f"清理 {name}（{size_gb:.2f} GiB），优先回收站、可还原"
+    if action == "game-patch":
+        return f"清理 {name} 的旧更新包（{size_gb:.2f} GiB）"
+    if action == "uninstall":
+        return f"卸载 {name}（调用官方卸载程序）"
+    if action == "app-clean":
+        return f"在应用内清理 {name}，脚本不代删"
+    if action in ("recycle", "recycle-review"):
+        return "清空回收站（可还原；清空后才真正释放）"
+    if action == "system":
+        return f"{name}：只打开官方入口，不改配置"
+    return name
+
+
+# ── v1.6.0：应用数据按内容性质分级。默认保留，不把用户数据当缓存。 ──
+APP_CONTENT_PROFILES = [
+    (("xwechat_files", "wechat", "weixin", "微信"), {
+        "kind": "userdata", "label": "微信聊天文件", "migratable": True, "appClean": True,
+        "note": "这里可能包含微信聊天图片、语音和接收的文件；删掉后微信里就看不到这些内容。",
+        "entry": "微信 › 设置 › 文件管理"}),
+    (("tencent files", "qq"), {
+        "kind": "userdata", "label": "QQ 聊天文件", "migratable": True, "appClean": True,
+        "note": "这里可能包含 QQ 聊天图片和接收的文件；删掉后聊天里就看不到。",
+        "entry": "QQ › 设置 › 文件管理"}),
+    (("baidunetdisk", "百度网盘"), {
+        "kind": "sync", "label": "百度网盘同步目录", "migratable": False, "appClean": False,
+        "cloud": True,
+        "note": "这是网盘的同步/下载目录；删除本地文件可能同步删除云端文件，默认保留。"}),
+    (("doubao", "豆包"), {
+        "kind": "session", "label": "豆包数据", "migratable": False, "appClean": False,
+        "note": "只凭目录名能确认它属于豆包；具体内容需要下钻确认，默认保留。"}),
+    (("workbuddy",), {
+        "kind": "workspace", "label": "WorkBuddy 工作区", "migratable": False, "appClean": False,
+        "note": "这是 WorkBuddy 的工作区/会话数据，删了会丢历史记录，默认保留。"}),
+]
+DOWNLOAD_NAME_HINTS = ("下载", "download", "卡拉米", "暂存")
+# 这些子目录名可以确认是"缓存"，可以单独建议清理
+CONFIRMED_CACHE_DIRS = {"cache", "caches", "cache2", "code cache", "gpucache", "shadercache",
+                        "dxcache", "glcache", "crashpad", "crashes", "tmp", "temp",
+                        "update_download", "cachestorage", "logs", "log"}
+
+
+def content_profile(name, path_text=""):
+    """按名称/路径判断内容性质：userdata / sync / session / workspace / downloads / None。
+
+    只按**目录名**判断；路径只能用长度 ≥6 的整段目录名匹配，
+    避免临时目录名里偶然含 "qq" 之类短词造成误判。
+    """
+    low = str(name or "").casefold()
+    segments = {seg.casefold() for seg in str(path_text or "").replace("/", "\\").split("\\") if seg}
+    for keys, info in APP_CONTENT_PROFILES:
+        for key in keys:
+            if key in low or (len(key) >= 6 and key in segments):
+                return dict(info)
+    if any(hint in low for hint in DOWNLOAD_NAME_HINTS):
+        return {"kind": "downloads", "label": "下载/暂存目录", "migratable": False,
+                "appClean": False,
+                "note": "这是下载/暂存目录，里面可能有安装包、素材或正在用的项目；建议先查看具体文件。"}
+    return None
+
+
+def action_texts(row, action, disposition=None):
+    """动作 → 文案的唯一来源：一句话判断、一句后果、一句收益。"""
+    name = str((row or {}).get("name") or "该项")
+    size_gb = ((row or {}).get("bytes") or 0) / 1024 ** 3
+    prof = content_profile((row or {}).get("name"), (row or {}).get("path")) or {}
+    if action == "keep":
+        return {"summary": f"保留 {name}，本轮跳过",
+                "consequence": "不删除、不移动，什么都不变。",
+                "effect": "本轮不处理"}
+    if action == "review":
+        return {"summary": f"先看看 {name} 里是什么（{size_gb:.2f} GiB）",
+                "consequence": "只读列出内容，不会删任何东西。",
+                "effect": "本轮不处理，看清单后再决定"}
+    if action == "migrate":
+        if prof.get("kind") in ("userdata", "session", "sync", "workspace"):
+            return {"summary": f"搬到其它盘（{size_gb:.2f} GiB）",
+                    "consequence": "搬完要到应用设置里改存储位置，否则应用可能找不到数据。",
+                    "effect": f"源盘腾出约 {size_gb:.2f} GiB"}
+        return {"summary": f"搬到其它盘（{size_gb:.2f} GiB）",
+                "consequence": "只换位置、不删文件。",
+                "effect": f"源盘腾出约 {size_gb:.2f} GiB"}
+    if action == "app-clean":
+        entry = prof.get("entry") or "应用内的存储管理"
+        return {"summary": f"打开「{entry}」，由你自己挑要清的内容",
+                "consequence": "只打开设置页，脚本不删任何文件。",
+                "effect": "取决于你在应用里清多少"}
+    if action in ("delete", "game-patch"):
+        if disposition == "permanent":
+            return {"summary": f"永久删除 {name}（{size_gb:.2f} GiB）",
+                    "consequence": "无法从回收站恢复，删了就没了。",
+                    "effect": f"释放约 {size_gb:.2f} GiB"}
+        return {"summary": f"移到回收站：{name}（{size_gb:.2f} GiB）",
+                "consequence": "可以先在回收站还原；清空回收站后才真正腾出空间。",
+                "effect": f"清空回收站后释放约 {size_gb:.2f} GiB"}
+    if action in ("recycle", "recycle-review"):
+        return {"summary": "清空回收站",
+                "consequence": "清空后无法再还原。",
+                "effect": "释放回收站占用"}
+    if action == "uninstall":
+        return {"summary": f"卸载 {name}",
+                "consequence": "只移除程序本体和登记，不动文档、存档和配置。",
+                "effect": "释放该软件占用"}
+    if action == "system":
+        return {"summary": f"{name}：打开官方入口",
+                "consequence": "只打开设置，脚本不改任何配置。",
+                "effect": "以你实际操作为准"}
+    return {"summary": name, "consequence": "", "effect": ""}
+
+
 def finalize_proposals(state):
     """为每条建议生成后端权威的动作白名单与目标盘候选（幂等）。AI 只给建议，权限由此处决定。"""
     disks = sorted(r["disk"] for r in disk_rows() if "free" in r)
     rows = {r["id"]: r for r in state.get("found", [])}
     state["proposals"] = [p for p in state.get("proposals", []) if p.get("id") in rows
                           and (p["action"] != "migrate" or can_migrate(rows[p["id"]]))]
+    # 扫描阶段可能把下钻的普通目录直接判为 delete；这里统一复核：
+    # 名字像软件/缓存/环境的，降级为跳过，交用户手动确认，避免误删要重装的目录。
+    for p in state["proposals"]:
+        row = rows.get(p.get("id"), {})
+        if p.get("action") == "delete" and looks_like_software_data(row):
+            p["action"] = "migrate"
+            p["recommendation"] = (f"该目录 {row.get('name')} 可能是软件或可重建环境，"
+                                   f"已改为默认跳过；确认无用后可手动选择搬迁或清理。")
     for p in state.get("proposals", []):
         action = p.get("action")
         row = rows.get(p.get("id"), {})
+        # v1.6.0：应用数据/下载目录默认保留，先看再决定。
+        prof = content_profile(row.get("name"), row.get("path"))
+        kind = (prof or {}).get("kind", "")
+        p["contentKind"] = kind
+        p["contentLabel"] = (prof or {}).get("label", "")
+        p["contentNote"] = (prof or {}).get("note", "")
+        p["cloudSync"] = bool((prof or {}).get("cloud"))
+        if kind in ("userdata", "sync", "session", "workspace", "downloads") \
+                and action in ("migrate", "delete", "app-clean"):
+            action = "review" if kind == "downloads" else "keep"
+            p["action"] = action
+            p["targetDisks"] = []
+            p["targetDisk"] = None
+            p["needAppReset"] = False
+            p["lookInside"] = kind == "downloads"
         if action == "migrate":
+            # 统一纠正迁移提醒：只有应用数据目录才需要改存储位置；
+            # 下载目录、项目目录、普通用户数据搬迁后一般无需改动。
+            p["needAppReset"] = row.get("kind") == "migrate-app"
             src = (row.get("disk") or "").upper()
             targets = [d for d in disks if d != src]
             p["targetDisks"] = targets
@@ -1161,20 +1530,98 @@ def finalize_proposals(state):
             # 用户明确要求：可搬迁项也允许用户主动选择"直接清理"（永久删除）。
             # 仅对 migrate 类（用户数据/应用数据）且不在系统保护名单内的目录开放；
             # 默认动作仍是搬迁，必须用户主动切换——绝不默认选中删除。
-            if _can_delete(row):
+            if _may_delete(row):
                 allowed.append("delete")
-        elif action in ("app-clean", "uninstall", "system", "read-space", "recycle", "recycle-review"):
+            # 用户要的是真正腾出空间，不是把东西换个盘。对普通用户数据目录
+            # （下载、暂存、一般数据），若硬边界 _can_delete 允许删除，默认推荐"直接清理"；
+            # 应用数据仍推荐搬迁或应用内清理，避免删掉正在用的软件数据。
+            # 旧项目副本（只有 _can_delete_manual 放行）不默认删：默认仍是搬迁，
+            # 删除只作为可选项，必须用户自己切换，避免误点删掉整个代码仓库。
+            # 名字含已知应用关键词的（微信/QQ/浏览器/网盘等）即使被标为一般数据也不默认删。
+            default_delete = (_can_delete(row) and not looks_like_software_data(row))
+            if "delete" in allowed and row.get("kind") == "migrate-user" and default_delete:
+                action = "delete"
+                p["action"] = "delete"
+                p["targetDisks"] = []
+                p["targetPath"] = None
+                p["needAppReset"] = False
+                source_disk = (row.get("disk") or "").upper()
+                p["recommendation"] = (f"直接清理 {row.get('name')}（{(row.get('bytes') or 0)/1024**3:.1f} GiB），"
+                                       f"腾出 {source_disk} 盘空间；优先移入回收站可还原，"
+                                       f"清空回收站后才真正释放，请确认无用后再选。")
+                p["impact"] = ("将清理整个目录：优先移入回收站（可在回收站按原位置还原），"
+                               "移入回收站不会立即释放空间，清空回收站后才真正腾出；"
+                               "体积超过回收站上限或回收站不可用时直接永久删除，立即释放，"
+                               "并自动留存删除清单（含顶层文件列表）与审计日志。"
+                               "仅限已确认不再需要的数据；代码仓库、正在使用的软件数据不在可删范围内。")
+            elif "app-clean" in allowed and row.get("kind") == "migrate-app":
+                # 应用数据：不搬也不删整个目录，优先建议应用内清理缓存
+                action = "app-clean"
+                p["action"] = "app-clean"
+        elif action in ("keep", "review"):
+            # 用户数据默认保留；只有确认支持迁移/有应用内入口时才额外给动作。
             allowed = [action]
+            if (prof or {}).get("migratable"):
+                allowed.append("migrate")
+                p["needAppReset"] = True
+                p["targetDisks"] = [d for d in disks if d != (row.get("disk") or "").upper()]
+            if (prof or {}).get("appClean"):
+                allowed.append("app-clean")
+        elif action == "delete":
+            # 扫描阶段直接生成的删除项：复核白名单后才允许删除，避免漏掉校验。
+            # 复核不通过时降级为"可搬迁"，不能让用户看到"建议删除"却只给跳过。
+            if _may_delete(row):
+                allowed = ["delete"]
+            elif can_migrate(row):
+                action = "migrate"
+                p["action"] = "migrate"
+                p["needAppReset"] = row.get("kind") == "migrate-app"
+                p["targetDisks"] = [d for d in disks if d != (row.get("disk") or "").upper()]
+                p["targetPath"] = None
+                allowed = ["migrate"] + (["app-clean"] if row.get("kind") == "migrate-app" else [])
+                p["recommendation"] = (f"{row.get('name')} 的删除证据不足，本轮默认不清理，"
+                                       f"改为可搬迁；确认确实无用后再单独处理。")
+            else:
+                p["drop"] = True
+                allowed = []
+        elif action in ("app-clean", "uninstall", "system", "read-space", "recycle",
+                        "recycle-review", "game-patch", "reset"):
+            # 卸载必须带可信的卸载方案（注册表登记或 Steam 清单），否则不给这个选项。
+            if action == "uninstall" and not p.get("uninstall"):
+                p["drop"] = True
+                allowed = []
+            elif action == "game-patch" and not _may_delete(row):
+                # 页面与执行共用同一判据：补丁证据不成立时本轮只展示占用，不给任何动作。
+                p["drop"] = True
+                allowed = []
+                row["actionHint"] = "补丁证据已变化（文件缺失/大小改变/疑似在下载），本轮只展示占用。"
+            elif action == "reset" and not (ENABLE_CONTAINER_RESET and p.get("resetPlan")):
+                allowed = ["skip"]
+            else:
+                allowed = [action]
         else:
             allowed = []
         if "skip" not in allowed:
             allowed.append("skip")
         p["allowedActions"] = allowed
         p["recommendedAction"] = action
+        texts = {}
+        for act in allowed:
+            if act in ("delete", "game-patch"):
+                texts[act] = {"recycle": action_texts(row, act, "recycle"),
+                              "permanent": action_texts(row, act, "permanent")}
+            else:
+                texts[act] = action_texts(row, act)
+        p["texts"] = texts
+        p["summary"] = ((texts.get(action) or {}).get("summary")
+                        or _proposal_summary(p, row, action))
         # 推荐目标盘优先非系统盘（下拉仍列出全部盘，用户可自行决定）
         pref = next((d for d in (p.get("targetDisks") or []) if not is_system_disk(d)), None)
         p["recommendedTargetDisk"] = p.get("targetDisk") or pref or (
             p["targetDisks"][0] if p.get("targetDisks") else None)
+
+    # 复核后既不能安全删除、也不能搬迁的项退出本轮清单，避免页面留下"只能跳过"的死行。
+    state["proposals"] = [p for p in state.get("proposals", []) if not p.pop("drop", False)]
 
     # 可删项只保留"最外层"：若某可删目录的祖先目录也可删，则收回子项的删除权限，
     # 避免父目录与子目录同时出现在可删列表里造成误删与重复计算。
@@ -1187,6 +1634,23 @@ def finalize_proposals(state):
         if any(path != other and path.startswith(other + "\\") for other in delete_paths):
             prop = next(p for p in state["proposals"] if p["id"] == pid)
             prop["allowedActions"] = [a for a in prop["allowedActions"] if a != "delete"]
+
+    # 可搬迁项只保留"最外层"：父目录迁移会把子目录一起搬走，子目录单独列出会重复计数、
+    # 也让用户误以为是多份重复数据。这里把有祖先迁移项的子项降级为"仅展示"，并说明原因。
+    migrate = [(p["id"], str(rows.get(p["id"], {}).get("path") or "").rstrip("\\").casefold())
+               for p in state.get("proposals", []) if p.get("action") == "migrate"]
+    migrate_paths = [path for _, path in migrate if path]
+    for pid, path in migrate:
+        if not path:
+            continue
+        if any(path != other and path.startswith(other + "\\") for other in migrate_paths):
+            prop = next(p for p in state["proposals"] if p["id"] == pid)
+            prop["allowedActions"] = ["skip"]
+            prop["recommendedAction"] = "skip"
+            prop["containedIn"] = "已包含在上级目录的迁移中，无需单独处理"
+            row = rows.get(pid)
+            if row is not None:
+                row["actionHint"] = "已包含在上级目录的迁移中，无需单独处理。"
 
 
 def decisions_digest(decisions):
@@ -1214,7 +1678,8 @@ def validate_decisions(state, decisions):
         action = item.get("action")
         if action == "uninstall" and prop.get("auto"):
             raise ValueError("历史自动卸载建议已停用，请在 Windows 已安装应用中重新核实。")
-        if state.get("simulation") and action not in ("app-clean", "skip"):
+        if state.get("simulation") and action not in ("app-clean", "skip", "delete",
+                                                     "game-patch", "reset", "keep", "review"):
             raise ValueError("演示轮次只接受模拟的应用清理选项。")
         allowed = prop.get("allowedActions") or [prop.get("action"), "skip"]
         if action not in allowed:
@@ -1222,12 +1687,40 @@ def validate_decisions(state, decisions):
         if action == "skip":
             continue
         normalized = {"id": pid, "action": action}
-        if action == "delete":
+        if action in ("delete", "game-patch"):
             # 永久删除必须由用户二次确认（页面弹窗确认后回传 confirmDelete）。
             if not item.get("confirmDelete"):
                 raise ValueError(f"{row.get('name')} 的删除未确认，已拒绝。")
-            if not _can_delete(row):
+            if not _may_delete(row):
                 raise ValueError(f"{row.get('name')} 不允许直接删除。")
+            # v1.5.8：处置方式随回执一起锁定。缺少该字段（旧回执）时**只允许可还原的回收站**，
+            # 不再沿用"回收站失败或超限就转永久删除"的隐式行为。
+            disposition = item.get("disposition") or ""
+            if disposition not in ("", "recycle", "permanent"):
+                raise ValueError(f"{row.get('name')} 的清理方式无效。")
+            if not disposition:
+                disposition = "recycle"
+                normalized["legacyRecycleOnly"] = True
+            normalized["disposition"] = disposition
+            if action == "game-patch":
+                if not ENABLE_GAME_PATCH or row.get("kind") != "game-patch":
+                    raise ValueError(f"{row.get('name')} 未启用补丁清理。")
+                if not game_patch_still_valid(row):
+                    raise ValueError(f"{row.get('name')} 的补丁证据已变化，请重新排查。")
+        if action == "reset":
+            if not ENABLE_CONTAINER_RESET:
+                raise ValueError(f"{row.get('name')} 当前版本只支持打开管理入口，不做自动重置。")
+            if row.get("kind") != "container-store" or not prop.get("resetPlan"):
+                raise ValueError(f"{row.get('name')} 没有经过验证的重置入口。")
+            if not item.get("confirmReset"):
+                raise ValueError(f"{row.get('name')} 的重置未确认，已拒绝。")
+        if action == "uninstall":
+            # 代跑卸载必须用户明确确认，且方案来自注册表/Steam 清单，不能由页面自带命令。
+            if not item.get("confirmUninstall"):
+                raise ValueError(f"{row.get('name')} 的卸载未确认，已拒绝。")
+            plan = prop.get("uninstall") or {}
+            if plan.get("method") not in ("msi", "exe", "steam", "manual"):
+                raise ValueError(f"{row.get('name')} 没有可用的卸载登记，请手动卸载。")
         if action == "migrate":
             if not can_migrate(row):
                 raise ValueError(f"{row.get('name')} 不符合目录迁移条件。")
@@ -1291,6 +1784,258 @@ def build_composition(state, src_disk, units):
                   for k, b in buckets.items()]
     return {"disk": src_disk, "scannedBytes": total, "categories": categories,
                             "note": "按目录用途归类统计（逻辑大小，含硬链接去重）；仅列识别到的部分。"}
+
+
+# ── v1.5.8 环境能力：只盘点有实据的对象；默认只给管理入口，不自动重置 ──
+GAME_PATCH_PLATFORMS = {
+    "naraka": ("永劫无间", "网易游戏 › 游戏库 › 永劫无间 › 设置 › 修复/清理"),
+    "永劫": ("永劫无间", "网易游戏 › 游戏库 › 永劫无间 › 设置 › 修复/清理"),
+    "qqspeed": ("QQ飞车", "WeGame › 游戏库 › QQ飞车 › 右侧「…」› 修复/清理更新缓存"),
+    "飞车": ("QQ飞车", "WeGame › 游戏库 › QQ飞车 › 右侧「…」› 修复/清理更新缓存"),
+}
+
+
+def _app_platform(text):
+    low = str(text or "").casefold()
+    for key, value in GAME_PATCH_PLATFORMS.items():
+        if key in low:
+            return value
+    return None
+
+
+def _wsl_distros():
+    """从注册表读已注册 WSL 发行版及其虚拟磁盘位置。"""
+    entries = []
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Lxss") as root:
+            index = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(root, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    with winreg.OpenKey(root, name) as key:
+                        distro = winreg.QueryValueEx(key, "DistributionName")[0]
+                        base = winreg.QueryValueEx(key, "BasePath")[0]
+                except OSError:
+                    continue
+                base = str(base).replace("\\\\?\\", "")
+                entries.append((str(distro), Path(base) / "ext4.vhdx"))
+    except OSError:
+        return entries
+    return entries
+
+
+def add_environment_proposals(state):
+    """登记游戏旧补丁、Docker/容器存储、WSL 磁盘；按证据决定开放哪种动作。"""
+    if not (ENABLE_CONTAINER_STORES or ENABLE_GAME_PATCH):
+        return
+    known = {str(r.get("path", "")).casefold().rstrip("\\") for r in state.get("found", [])}
+    # 未读取说明：扫描时拒绝访问的子项如实标注，不当作"没有"。
+    for row in state.get("found", []):
+        errors = int(row.get("errors") or 0)
+        if errors and "未读取" not in str(row.get("coverage") or ""):
+            row["coverage"] = f"{row.get('coverage') or '目录逻辑大小'} · {errors} 项未读取（拒绝访问）"
+
+    def add_row(path, size, name, kind, purpose, extra=None):
+        key = str(path).casefold().rstrip("\\")
+        if key in known:
+            return None
+        m = re.match(r"^([A-Za-z]):", str(path))
+        row = {"id": uuid.uuid4().hex, "disk": (m.group(1).upper() if m else ""),
+               "path": str(path), "name": name, "bytes": size, "kind": kind,
+               "kindName": purpose, "purpose": purpose, "coverage": "按实据识别",
+               "directory": True, "links": 0, "errors": 0, "pending": False,
+               "discovered": True}
+        row.update(extra or {})
+        state["found"].append(row)
+        known.add(key)
+        return row
+
+    if ENABLE_GAME_PATCH:
+        for app_row in [r for r in state.get("found", []) if r.get("kind") == "installed-app"]:
+            root = Path(str(app_row.get("path") or ""))
+            if not root.is_dir():
+                continue
+            for patch in detect_game_patch(root):
+                platform = _app_platform(app_row.get("name") or "") or _app_platform(root.name)
+                if not platform:
+                    # 认不出平台：只展示占用与依据，不生成可执行动作。
+                    add_row(patch["path"], patch["bytes"], Path(patch["path"]).name,
+                            "game-patch", "疑似游戏更新包（未识别平台）",
+                            {"patchFiles": patch["files"], "coverage": "补丁清单已读取"})
+                    continue
+                game, entry = platform
+                row = add_row(patch["path"], patch["bytes"], Path(patch["path"]).name,
+                              "game-patch", f"{game} 旧更新包",
+                              {"patchFiles": patch["files"], "platform": game,
+                               "coverage": f"补丁清单 {len(patch['files'])} 个文件"})
+                if row is None:
+                    continue
+                state["proposals"].append({
+                    "id": row["id"], "action": "game-patch", "estimate": patch["bytes"],
+                    "evidence": (f"目录内 {len(patch['files'])} 个文件全部是更新包"
+                                 "（.yjwjp / patch_*.exe 等），且没有下载中的临时文件"),
+                    "recommendation": (f"{game} 的旧更新包，占 {patch['bytes']/1024**3:.2f} GiB；"
+                                       "更新安装完成后可清理，客户端需要时会重新下载。"),
+                    "impact": "只删更新包，不动游戏本体与存档；清理后下次更新可能需要重新下载。",
+                    "entry": entry, "auto": False,
+                    "allowedActions": ["game-patch", "skip"],
+                })
+
+    if ENABLE_CONTAINER_STORES:
+        local = Path(os.environ.get("LOCALAPPDATA") or "")
+        programdata = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
+        docker_dir = local / "Docker"
+        if docker_dir.is_dir():
+            for vhdx in (docker_dir / "wsl" / "disk").glob("*.vhdx"):
+                try:
+                    size = vhdx.stat().st_size
+                except OSError:
+                    continue
+                row = add_row(vhdx, size, vhdx.name, "container-store",
+                              "Docker 数据盘（Linux 容器）", {"coverage": "数据盘文件大小"})
+                if not row:
+                    continue
+                state["proposals"].append({
+                    "id": row["id"], "action": "system", "estimate": None,
+                    "estimateNote": "这里只统计逻辑大小；硬链接/稀疏/压缩会让实际释放明显更小，故不计入预计收益。",
+                    "recommendation": (f"Docker 的 Linux 容器数据盘占 {size/1024**3:.2f} GiB；"
+                                       "如需回收，先在 Docker 里清理不用的镜像/容器。"),
+                    "impact": ("直接删除该文件等于清空全部镜像、容器和数据卷，Docker 会重建空环境；"
+                               "本版本不代做，只打开官方管理入口。"),
+                    "target": "打开 Docker Desktop › Troubleshoot › Clean / purge data",
+                    "auto": False,
+                })
+        cbase = programdata / "Microsoft" / "Windows" / "Containers"
+        for folder, label in (("Layers", "Windows 容器镜像层"),
+                              ("ContainerStorages", "Windows 容器存储"),
+                              ("Snapshots", "Windows 容器快照")):
+            target_dir = cbase / folder
+            if not target_dir.is_dir():
+                continue
+            try:
+                size, _ = _dir_bytes(target_dir)
+            except OSError:
+                size = 0
+            if not size:
+                continue
+            row = add_row(target_dir, size, folder, "container-store", label,
+                          {"coverage": "目录逻辑大小（含硬链接/压缩，实际释放可能小于此值）"})
+            if not row:
+                continue
+            state["proposals"].append({
+                "id": row["id"], "action": "system", "estimate": None,
+                "estimateNote": "这里只统计逻辑大小；硬链接/稀疏/压缩会让实际释放明显更小，故不计入预计收益。",
+                "recommendation": f"{label} 占 {size/1024**3:.2f} GiB（按目录逻辑大小统计）。",
+                "impact": ("这是 Docker 自己管理的存储，不能靠删目录处理；"
+                           "逻辑大小通常远大于实际占用。请在 Docker 里清理或重置。"),
+                "target": "打开 Docker Desktop › Troubleshoot › Clean / purge data",
+                "auto": False,
+            })
+        for distro, vhdx in _wsl_distros():
+            try:
+                if not vhdx.is_file():
+                    continue
+                size = vhdx.stat().st_size
+            except OSError:
+                continue
+            row = add_row(vhdx, size, f"{distro} · ext4.vhdx", "container-store",
+                          f"WSL 发行版磁盘：{distro}", {"wslDistro": distro,
+                                                       "coverage": "虚拟磁盘文件大小"})
+            if not row:
+                continue
+            state["proposals"].append({
+                "id": row["id"], "action": "system", "estimate": None,
+                "estimateNote": "这里只统计逻辑大小；硬链接/稀疏/压缩会让实际释放明显更小，故不计入预计收益。",
+                "recommendation": (f"WSL 发行版「{distro}」的整个 Linux 文件系统在这个文件里，"
+                                   f"占 {size/1024**3:.2f} GiB。"),
+                "impact": ("里面可能有你的项目、数据库和用户文件；删除或重置会整体丢失。"
+                           "只能由你在 WSL 里自行管理，本工具不会删除它。"),
+                "target": f"确认发行版后运行：wsl --shutdown；wsl --manage {distro} --set-sparse true（仅压缩稀疏，不删数据）",
+                "auto": False,
+            })
+
+
+def _has_project_marker(path):
+    try:
+        return any((Path(path) / marker).exists() for marker in PROJECT_MARKERS)
+    except OSError:
+        return False
+
+
+def add_app_content_proposals(state):
+    """v1.6.0：应用数据按证据细分。
+
+    - 已确认的缓存子目录（名字就是 cache/tmp/log 等）单独成建议，可清；
+    - 会话 / 同步 / 工作区 / 归属不明的父目录默认保留；
+    - 下载目录列出占用最大的子项，并标出可能正在使用的项目。
+    """
+    if not ENABLE_APP_CONTENT:
+        return
+    rows = {r["id"]: r for r in state.get("found", [])}
+    known = {str(r.get("path", "")).casefold().rstrip("\\") for r in state.get("found", [])}
+    extra = []
+    for p in list(state.get("proposals", [])):
+        row = rows.get(p.get("id"))
+        if not row:
+            continue
+        prof = content_profile(row.get("name"), row.get("path"))
+        kind = (prof or {}).get("kind", "")
+        if kind not in ("userdata", "sync", "session", "workspace", "downloads"):
+            continue
+        root = Path(str(row.get("path") or ""))
+        if not root.is_dir():
+            continue
+        children = []
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        children.append((entry.name, entry.path))
+                    if len(children) >= 60:
+                        break
+        except OSError:
+            continue
+        if kind == "downloads":
+            sized = []
+            for name, child_path in children:
+                try:
+                    size, _ = _dir_bytes(child_path, limit_files=20000)
+                except OSError:
+                    continue
+                sized.append({"name": name, "path": child_path, "bytes": size})
+            sized.sort(key=lambda item: -item["bytes"])
+            row["topChildren"] = sized[:6]
+            row["inUseHint"] = any(_has_project_marker(item["path"]) for item in sized[:6])
+            continue
+        for name, child_path in children:
+            key = child_path.casefold().rstrip("\\")
+            if key in known or name.casefold() not in CONFIRMED_CACHE_DIRS:
+                continue
+            try:
+                size, _ = _dir_bytes(child_path)
+            except OSError:
+                continue
+            if size < 8 * 1024 ** 2:
+                continue
+            label = (prof or {}).get("label") or "应用"
+            child = {"id": uuid.uuid4().hex, "disk": row.get("disk"), "path": child_path,
+                     "name": name, "bytes": size, "directory": True, "kind": "cache",
+                     "kindName": f"{label} · 缓存", "purpose": f"{label} 的缓存子目录",
+                     "coverage": "按目录名确认是缓存", "links": 0, "errors": 0,
+                     "pending": False, "discovered": True}
+            state["found"].append(child)
+            known.add(key)
+            extra.append({"id": child["id"], "action": "app-clean", "estimate": size,
+                          "recommendation": f"已确认是缓存：{name}（{size/1024**3:.2f} GiB）。",
+                          "impact": "只清这个缓存子目录，不动会话、同步文件和工作区。",
+                          "auto": False})
+    state["proposals"].extend(extra)
 
 
 def auto_plan(state, seconds):
@@ -1569,6 +2314,8 @@ def auto_plan(state, seconds):
     # 全局去重：下钻与路径识别可能把同一路径登记多次（大小写/来源不同），
     # 保留 bytes 最大的一条，并同步删掉指向被合并行的建议。
     dedup_found(state)
+    add_environment_proposals(state)
+    add_app_content_proposals(state)
     state["proposals"].sort(key=lambda p: -(p.get("estimate") or 0))
     notes.append(f"已自动生成 {len(state['proposals'])} 条建议（含迁移、系统项、回收站与大目录用途识别）。")
     return notes
@@ -1642,6 +2389,12 @@ def create_run(args, disks):
         if args.command == "deep":
             warnings.extend(auto_plan(state, args.seconds))
         add_application_usage(state)
+        annotate_found(state, 8 if args.command == "scan" else EXPLAIN_TOTAL_SECONDS)
+        if args.command == "deep":
+            add_installed_app_proposals(state)
+            add_decision_evidence(state)
+            find_duplicate_groups(state)
+            compare_project_families(state)
     if args.command in ("basic", "deep"):
         state["basic"] = execute_basic(disks)
     directory.mkdir(parents=True, exist_ok=True)
@@ -1684,6 +2437,1175 @@ def add_application_usage(state):
     except OSError:
         state["applications"] = []
         state["warnings"].append("本次读取 Windows 应用盘点时遇到权限或系统错误。")
+
+
+def _git_evidence(path):
+    """只读检查目录是否含未提交/未推送内容，作为"是否还在用"的证据。"""
+    try:
+        if not (Path(path) / ".git").exists():
+            return None
+    except OSError:
+        return None
+
+    def git(*args):
+        try:
+            result = subprocess.run(["git", "-C", path, *args], capture_output=True,
+                                    text=True, timeout=6, errors="replace")
+            return result.returncode == 0, (result.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError):
+            return False, ""
+
+    ok, status = git("status", "--porcelain")
+    if not ok:
+        return None
+    if status:
+        return f"Git 仓库有 {len(status.splitlines())} 项未提交改动，删除会丢失，建议保留"
+    ok, ahead = git("rev-list", "--count", "@{u}..HEAD")
+    if ok and ahead.isdigit() and int(ahead) > 0:
+        return f"Git 仓库干净，但有 {ahead} 个提交未推送，建议保留"
+    return "Git 仓库干净且无未推送提交，可考虑迁移而非删除"
+
+
+RECENT_DAYS = 7
+EXPLAIN_INSIDE_MIN = 512 * 1024 ** 2
+EXPLAIN_INSIDE_LIMIT = 40
+EXPLAIN_INSIDE_SECONDS = 0.4
+EXPLAIN_TOTAL_SECONDS = 20
+# 下钻：只给大目录建两层树，节点数受限，避免为了展示再扫一遍全盘
+TREE_MIN_BYTES = 1024 ** 3
+TREE_ROWS = 12
+TREE_SECONDS = 1.0
+TREE_CHILDREN = 12
+TREE_NEST_MIN = 256 * 1024 ** 2
+TREE_NEST_COUNT = 3
+TREE_KIDS = 8
+
+GAME_HINTS = ("game", "游戏", "dnf", "naraka", "永劫", "飞车", "wegame", "steam", "epic")
+GAME_LABELS = {
+    "dnf": "《地下城与勇士》游戏客户端（腾讯）",
+    "地下城与勇士": "《地下城与勇士》游戏客户端（腾讯）",
+    "naraka": "《永劫无间》游戏客户端（网易）",
+    "永劫无间": "《永劫无间》游戏客户端（网易）",
+    "qq飞车": "《QQ飞车》游戏客户端（腾讯）",
+    "飞车": "《QQ飞车》游戏客户端（腾讯）",
+}
+# 启动器托管的游戏：注册表里查不到卸载登记，但平台那边一定有卸载入口。
+# 文案要指名道姓，不能只说"去启动器里卸"——用户不知道该打开哪个。
+GAME_PLATFORMS = {
+    "dnf": ("WeGame", "打开 WeGame › 左侧「游戏库」› 找到该游戏 › 右键「卸载」"),
+    "地下城与勇士": ("WeGame", "打开 WeGame › 左侧「游戏库」› 找到该游戏 › 右键「卸载」"),
+    "naraka": ("网易游戏 / Steam（看你在哪买的）",
+               "网易端：打开网易游戏平台 › 我的游戏 › 卸载；Steam 端：库 › 右键 › 管理 › 卸载"),
+    "永劫无间": ("网易游戏 / Steam（看你在哪买的）",
+                 "网易端：打开网易游戏平台 › 我的游戏 › 卸载；Steam 端：库 › 右键 › 管理 › 卸载"),
+    "qq飞车": ("WeGame", "打开 WeGame › 左侧「游戏库」› 找到该游戏 › 右键「卸载」"),
+    "飞车": ("WeGame", "打开 WeGame › 左侧「游戏库」› 找到该游戏 › 右键「卸载」"),
+}
+# 游戏目录里常见的自带卸载器（只在安装目录根层认，避免误跑组件目录里的卸载器）
+LOCAL_UNINSTALLERS = ("uninstall.exe", "uninst.exe", "unins000.exe")
+
+
+def _local_uninstaller(location, depth=2):
+    """安装目录里的自带卸载程序。返回 (路径, 是否在根层)。
+    根层的才敢代跑；一层子目录里的只用来提示，避免误跑启动器或组件卸载器。"""
+    root = Path(str(location or ""))
+    if not str(root) or not root.is_dir():
+        return "", False
+    for name in LOCAL_UNINSTALLERS:
+        candidate = root / name
+        if candidate.is_file():
+            return str(candidate), True
+    if depth < 2:
+        return "", False
+    skip = ("launcher", "redist", "directx", "vcredist", "tgp", "dotnet", "common")
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        return "", False
+    for child in children:
+        if not child.is_dir() or any(word in child.name.casefold() for word in skip):
+            continue
+        for name in LOCAL_UNINSTALLERS:
+            candidate = child / name
+            if candidate.is_file():
+                return str(candidate), False
+    return "", False
+
+
+def _key_path(path):
+    return str(path or "").replace("/", "\\").rstrip("\\").casefold()
+
+
+def _is_appdata(path):
+    return "\\appdata\\" in _key_path(path)
+
+
+def installed_app_index():
+    """从注册表读已安装软件：名称、安装位置、发行方、安装日期。读不到就返回空。"""
+    try:
+        from app_usage import installed_entries
+    except ImportError:
+        return []
+    items = []
+    try:
+        for values in installed_entries():
+            name = str(values.get("DisplayName") or "").strip()
+            location = str(values.get("InstallLocation") or "").strip().strip('"')
+            if not name or not re.match(r"^[A-Za-z]:", location):
+                continue
+            items.append({"name": name, "path": _key_path(location),
+                          "publisher": str(values.get("Publisher") or "").strip(),
+                          "installDate": str(values.get("InstallDate") or "").strip()})
+    except OSError:
+        return []
+    items.sort(key=lambda item: -len(item["path"]))
+    return items
+
+
+# ── 卸载执行：只调用软件自己登记的卸载程序，绝不直接删目录 ──────────────────────
+# 这些是系统组件、运行库、驱动：即使注册表里有卸载串，也不代跑，避免把系统搞坏。
+UNINSTALL_GUARDED = (
+    "microsoft visual c++", "visual c++ redistributable", "microsoft .net", ".net runtime",
+    "windows driver", "driver package", "realtek", "nvidia", "amd radeon", "intel(r)",
+    "microsoft edge", "microsoft windows", "windows software development kit", "windows sdk",
+    "security update", "hotfix", "microsoft update", "windows defender", "antivirus",
+    "microsoft visual studio installer",
+)
+MSI_GUID_RE = re.compile(
+    r"\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}")
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+
+
+def _split_command(text):
+    """把 UninstallString 拆成 argv：尊重引号，保留带空格的路径，展开 %ProgramFiles% 这类变量。"""
+    text = os.path.expandvars(str(text or "").strip())
+    tokens, buf, quoted = [], [], False
+    for char in text:
+        if char == '"':
+            quoted = not quoted
+        elif char in " \t" and not quoted:
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(char)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _uninstall_index():
+    """注册表卸载登记：安装位置 → 名称、卸载串、静默串、MSI 产品码。"""
+    try:
+        from app_usage import installed_records
+    except ImportError:
+        return []
+    items = []
+    seen = set()
+    for record in installed_records():
+        values = record["values"]
+        location = os.path.expandvars(str(values.get("InstallLocation") or "").strip().strip('"'))
+        if not re.match(r"^[A-Za-z]:", location):
+            continue
+        name = str(values.get("DisplayName") or "").strip()
+        key = (name.casefold(), _key_path(location))
+        if key in seen:            # 同一软件在 HKCU/HKLM、32/64 位视图里重复登记，只留一条
+            continue
+        seen.add(key)
+        items.append({
+            "path": _key_path(location), "location": location,
+            "name": name,
+            "publisher": str(values.get("Publisher") or "").strip(),
+            "version": str(values.get("DisplayVersion") or "").strip(),
+            "hive": record["hive"], "view": record["view"], "subkey": record["subkey"],
+            "command": str(values.get("UninstallString") or "").strip(),
+            "quiet": str(values.get("QuietUninstallString") or "").strip(),
+            "msi": str(values.get("WindowsInstaller") or "").strip().casefold() in ("1", "true"),
+            "product": str(values.get("ProductCode") or "").strip(),
+        })
+    # 路径越长越精确；同路径优先机器级（HKLM）与 64 位视图，卸载权限更完整
+    items.sort(key=lambda item: (-len(item["path"]), item["hive"] != "HKLM", item["view"] != 0x0100))
+    return items
+
+
+def _is_system_executable(path):
+    """Windows 目录里的可执行文件不当卸载器（msiexec 单独处理）。"""
+    try:
+        system = Path(os.environ.get("SystemRoot", r"C:\Windows")).resolve()
+        resolved = Path(path).resolve()
+    except OSError:
+        return False
+    return system in resolved.parents
+
+
+def uninstall_plan(row, index, steam=None):
+    """给一个已安装目录生成卸载方案；没有把握就返回 None（宁可不给，也不乱跑命令）。"""
+    location = _key_path(row.get("path"))
+    if not location:
+        return None
+    record = next((item for item in index if item["path"] == location), None)
+    if record is not None:
+        name = record["name"]
+        if any(word in f"{name} {record['publisher']}".casefold() for word in UNINSTALL_GUARDED):
+            return None
+        command, quiet = record["command"], record["quiet"]
+        method, product = "", ""
+        if record["msi"] or command.casefold().startswith("msiexec"):
+            product = record["product"] or (MSI_GUID_RE.search(command).group(0)
+                                            if MSI_GUID_RE.search(command) else "")
+            if not product:
+                return None
+            method = "msi"
+        elif command:
+            tokens = _split_command(command)
+            exe = Path(tokens[0]) if tokens else None
+            if not exe or not exe.is_file() or _is_system_executable(exe):
+                return None
+            method = "exe"
+        else:
+            return None
+        return {
+            "name": name, "publisher": record["publisher"], "version": record["version"],
+            "installLocation": record["location"], "hive": record["hive"],
+            "view": record["view"], "subkey": record["subkey"],
+            "method": method, "productCode": product,
+            "silentAvailable": bool(quiet) or method == "msi",
+            "needsAdmin": record["hive"] == "HKLM",
+            "source": "注册表卸载登记",
+        }
+    # Steam 游戏：注册表里没有，走 Steam 自己的卸载入口
+    steam = steam or {}
+    match = next(((key, value) for key, value in steam.items()
+                  if location == key or location.startswith(key + "\\")), None)
+    if match and match[1].get("appid"):
+        key, value = match
+        if not Path(str(row.get("path"))).is_dir():
+            return None
+        return {
+            "name": value.get("name") or row.get("name"), "publisher": "Steam",
+            "version": "", "installLocation": str(row.get("path")),
+            "method": "steam", "appid": str(value["appid"]), "productCode": "",
+            "silentAvailable": False, "needsAdmin": False, "source": "Steam 清单",
+        }
+    # 游戏类但没有可调用的卸载程序（启动器托管）：只给正确做法，不代跑、也不建议删目录
+    game = _game_label(row.get("name"))
+    if game and str(row.get("name") or "").casefold() not in ("steam", "epic games", "wegame"):
+        platform, entry = (GAME_PLATFORMS.get(str(row.get("name") or "").casefold().strip())
+                           or GAME_PLATFORMS.get(game)
+                           or ("它的官方启动器", "在启动器里找到该游戏 › 卸载"))
+        local, at_root = _local_uninstaller(row.get("path"))
+        hint = (f"这台游戏由 {platform} 管理，Windows 的卸载登记里没有它，所以我不能替你点。"
+                f"正确做法：{entry}。直接删目录会残留注册表、反作弊和运行库。")
+        if local:
+            hint += (f" 它自己还带了一个卸载器（{local}），你也可以直接双击它，"
+                     f"在向导里看清是卸载游戏本体再确认；"
+                     f"{'' if at_root else '不过优先用平台那边的入口，平台会一并清掉反作弊和运行库。'}")
+        return {
+            "name": game, "publisher": "", "version": "",
+            "installLocation": str(row.get("path")), "method": "manual",
+            "productCode": "", "silentAvailable": False, "needsAdmin": False,
+            "source": "启动器托管", "platform": platform, "entry": entry,
+            "localUninstaller": local, "hint": hint,
+        }
+    return None
+
+
+def _registry_values(plan):
+    """按方案里的原始登记重新读取注册表，不采用页面或存档里的命令文本。"""
+    import winreg
+    hive = winreg.HKEY_LOCAL_MACHINE if plan.get("hive") == "HKLM" else winreg.HKEY_CURRENT_USER
+    with winreg.OpenKey(hive, UNINSTALL_KEY + "\\" + str(plan.get("subkey")),
+                        0, winreg.KEY_READ | int(plan.get("view") or 0)) as key:
+        return dict(winreg.EnumValue(key, i)[:2] for i in range(winreg.QueryInfoKey(key)[1]))
+
+
+def _registry_gone(plan):
+    import winreg
+    hive = winreg.HKEY_LOCAL_MACHINE if plan.get("hive") == "HKLM" else winreg.HKEY_CURRENT_USER
+    try:
+        with winreg.OpenKey(hive, UNINSTALL_KEY + "\\" + str(plan.get("subkey")),
+                            0, winreg.KEY_READ | int(plan.get("view") or 0)):
+            return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return None
+
+
+def uninstall_target(plan):
+    """执行前复核：登记还在、名称没变、卸载程序存在。返回 (argv, 是否静默)。"""
+    if not plan or plan.get("method") not in ("msi", "exe"):
+        raise ValueError("这条记录没有可用的卸载登记，请在 Windows 设置里手动卸载。")
+    try:
+        values = _registry_values(plan)
+    except OSError:
+        raise ValueError("注册表里已找不到这条安装登记，可能已经卸载或升级，请重新扫描。")
+    name = str(values.get("DisplayName") or "").strip()
+    if name.casefold() != str(plan.get("name") or "").casefold():
+        raise ValueError("安装登记的名称已变化，为安全起见请重新扫描后再决定。")
+    command = str(values.get("UninstallString") or "").strip()
+    quiet = str(values.get("QuietUninstallString") or "").strip()
+    product = str(values.get("ProductCode") or "").strip() or str(plan.get("productCode") or "")
+    if plan["method"] == "msi":
+        product = product or (MSI_GUID_RE.search(command).group(0)
+                              if MSI_GUID_RE.search(command) else "")
+        if not product:
+            raise ValueError("找不到 MSI 产品码，无法调用系统安装服务卸载。")
+        return ["msiexec.exe", "/x", product, "/qn", "/norestart"], True
+    if quiet:
+        tokens = _split_command(quiet)
+        silent = True
+    else:
+        tokens = _split_command(command)
+        silent = False
+    if not tokens:
+        raise ValueError("卸载命令为空，无法执行。")
+    exe = Path(tokens[0])
+    if not exe.is_file():
+        raise ValueError(f"卸载程序不存在：{exe}")
+    if _is_system_executable(exe):
+        raise ValueError("卸载程序位于系统目录，已拒绝代为执行。")
+    return tokens, silent
+
+
+class _SHELLEXECUTEINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("fMask", ctypes.c_ulong), ("hwnd", wintypes.HWND),
+        ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR),
+        ("lpParameters", wintypes.LPCWSTR), ("lpDirectory", wintypes.LPCWSTR),
+        ("nShow", ctypes.c_int), ("hInstApp", ctypes.c_void_p), ("lpIDList", ctypes.c_void_p),
+        ("lpClass", wintypes.LPCWSTR), ("hkeyClass", ctypes.c_void_p),
+        ("dwHotKey", wintypes.DWORD), ("hIcon", ctypes.c_void_p), ("hProcess", ctypes.c_void_p),
+    ]
+
+
+def _shell_execute(exe, params, *, admin=False, wait_ms=60000):
+    """用 ShellExecuteEx 启动卸载程序：支持 UAC 提权、正确处理带空格的参数。"""
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+    info = _SHELLEXECUTEINFOW()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = 0x00000040 | 0x00000400          # NOCLOSEPROCESS | FLAG_NO_UI
+    info.lpVerb = "runas" if admin else "open"
+    info.lpFile = str(exe)
+    info.lpParameters = params or None
+    info.nShow = 1
+    if not shell32.ShellExecuteExW(ctypes.byref(info)):
+        error = ctypes.get_last_error()
+        if error == 1223:
+            raise ValueError("你取消了管理员授权，卸载没有执行。")
+        raise OSError(f"无法启动卸载程序（系统错误 {error}）")
+    if not info.hProcess:
+        return None, False
+    try:
+        waited = kernel32.WaitForSingleObject(info.hProcess, int(wait_ms))
+        code = wintypes.DWORD()
+        kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
+        return int(code.value), waited == 258
+    finally:
+        kernel32.CloseHandle(info.hProcess)
+
+
+def _running_under(location):
+    """有没有进程正从这个目录运行；有就不能卸载。"""
+    try:
+        from app_usage import running_executables
+        running = running_executables()
+    except (ImportError, OSError):
+        return ""
+    root = Path(str(location or ""))
+    if not str(root):
+        return ""
+    for exe in running:
+        if root == exe.parent or root in exe.parents:
+            return exe.name
+    return ""
+
+
+def _uninstall_state(plan):
+    """卸载是否完成：注册表登记是否消失、安装目录是否还在。
+    注册表读不到时 gone 为 None，此时只能靠目录是否存在判断。"""
+    gone = _registry_gone(plan)
+    location = str(plan.get("installLocation") or "")
+    exists = bool(location) and Path(location).exists()
+    return gone, exists
+
+
+def _uninstall_done(gone, exists, has_path):
+    if gone is True:
+        return True
+    return bool(has_path) and not exists
+
+
+def execute_uninstall(plan, timeout=300):
+    """调用官方卸载程序并复核结果；绝不为了"删干净"去删目录。"""
+    if not plan or not plan.get("method"):
+        raise ValueError("这条记录没有可用的卸载登记，请在 Windows 设置里手动卸载。")
+    name = str(plan.get("name") or "该软件")
+    if plan.get("method") == "manual":
+        # 启动器托管的游戏：系统里没有可调用的卸载程序，我不代跑，只把正确入口说清。
+        return {"status": "待你手动完成", "statusKey": "manual",
+                "note": plan.get("hint") or "请在它的官方入口卸载，不要直接删目录。"}
+    if plan["method"] == "steam":
+        appid = str(plan.get("appid") or "")
+        if not appid.isdigit():
+            raise ValueError("Steam 应用编号无效，请在 Steam 里手动卸载。")
+        _shell_execute(f"steam://uninstall/{appid}", None, wait_ms=1500)
+        target = Path(str(plan.get("installLocation") or ""))
+        deadline = time.monotonic() + min(timeout, 180)
+        while time.monotonic() < deadline:
+            if not target.exists():
+                return {"status": "完成", "statusKey": "done",
+                        "note": f"已通过 Steam 卸载 {name}，安装目录已移除。"}
+            time.sleep(3)
+        return {"status": "待你确认", "statusKey": "pending", "note": (
+            f"已打开 Steam 的卸载确认窗口，请在 Steam 里点「卸载」完成；"
+            f"目录 {target} 仍在，说明还没执行。")}
+    busy = _running_under(plan.get("installLocation"))
+    if busy:
+        raise ValueError(f"{name} 正在运行（{busy}），请先退出该程序再卸载。")
+    # v1.5.8：卸载前先量一次安装目录，执行后再量一次，分别报告"目录减少"与"登记是否移除"。
+    location = str(plan.get("installLocation") or "")
+    before_bytes = _dir_bytes(location)[0] if location and Path(location).is_dir() else 0
+    try:
+        tokens, silent = uninstall_target(plan)
+    except ValueError as exc:
+        # v1.6.1：登记可能已被上一轮（同名重试）或其它卸载器移除。
+        # 按现场判断，不能一律当作"拒绝代跑"，否则会把已经成功的卸载报成失败。
+        still_there = bool(location) and Path(location).is_dir() and _dir_bytes(location)[0] > 0
+        if not still_there:
+            note = ("该软件的卸载登记已不存在，安装目录也已清空；"
+                    "按「已完成（此前已卸载）」登记，不需要再操作。")
+            _audit_uninstall(plan, "完成", note, "静默", None)
+            return {"status": "完成", "statusKey": "done", "note": note,
+                    "beforeBytes": before_bytes, "afterBytes": 0, "reducedBytes": before_bytes,
+                    "registryGone": True}
+        raise ValueError(
+            f"{exc} 但安装目录仍在（{location}）。请到「设置 › 应用」手动卸载，"
+            "或修复安装后再卸载。")
+    exe = tokens[0]
+    if not Path(exe).is_absolute():
+        exe = shutil.which(exe) or exe
+    params = subprocess.list2cmdline(tokens[1:])
+    deadline = time.monotonic() + max(UNINSTALL_POLL_MIN_SECONDS, timeout)
+    code, timed_out = _shell_execute(
+        exe, params, admin=bool(plan.get("needsAdmin")),
+        wait_ms=min(120000, max(30000, timeout * 1000 // 2)))
+    has_path = bool(plan.get("installLocation"))
+    gone, exists = _uninstall_state(plan)
+    while not _uninstall_done(gone, exists, has_path) and time.monotonic() < deadline:
+        time.sleep(3)
+        gone, exists = _uninstall_state(plan)
+    mode = "静默" if silent else "向导"
+    after_bytes = _dir_bytes(location)[0] if location and Path(location).is_dir() else 0
+    reduced = max(0, before_bytes - after_bytes)
+    evidence = {"beforeBytes": before_bytes, "afterBytes": after_bytes,
+                "reducedBytes": reduced, "registryGone": bool(gone)}
+    size_text = f"安装目录减少 {reduced/1024**3:.2f} GiB"
+    if _uninstall_done(gone, exists, has_path):
+        left = "" if not exists else (
+            f" 安装目录仍有残留（{location}），确认无用后可单独清理。")
+        note = (f"已调用官方卸载程序（{mode}）：卸载登记已移除，{size_text}。{left}"
+                f" 文档、存档和应用配置保留未动。")
+        if timed_out:
+            note = f"已调用官方卸载程序（{mode}）：卸载登记已移除，{size_text}。{left}"
+        _audit_uninstall(plan, "完成", note, mode, code)
+        return {"status": "完成", "statusKey": "done", "note": note, **evidence}
+    if not exists:
+        note = (f"已调用官方卸载程序（{mode}）：安装目录已删除（{size_text}），"
+                f"但卸载登记仍在，待确认。")
+        _audit_uninstall(plan, "部分完成", note, mode, code)
+        return {"status": "部分完成", "statusKey": "partial", "note": note, **evidence}
+    if reduced:
+        note = (f"已调用官方卸载程序（{mode}，退出码 {code}）：{size_text}，"
+                f"剩余 {after_bytes/1024**3:.2f} GiB 未清理。"
+                f"可能还在卸载中，或需要你在弹出的窗口里继续确认；"
+                f"确认剩余目录无用后可在本任务里继续处理。")
+        _audit_uninstall(plan, "部分完成", note, mode, code)
+        return {"status": "部分完成", "statusKey": "partial", "note": note, **evidence}
+    note = (f"已调用官方卸载程序（{mode}，退出码 {code}），安装目录大小未变化："
+            f"{location}。可能仍在等待你在弹出的窗口里确认，完成后请回到本对话复核。")
+    _audit_uninstall(plan, "待你确认", note, mode, code)
+    return {"status": "待你确认", "statusKey": "pending", "note": note, **evidence}
+
+
+def _audit_uninstall(plan, result, note, mode, code):
+    try:
+        audit = storage_root() / "audit"
+        audit.mkdir(parents=True, exist_ok=True)
+        line = {"time": timestamp(), "name": plan.get("name"),
+                "publisher": plan.get("publisher"), "method": plan.get("method"),
+                "mode": mode, "exitCode": code, "result": result,
+                "installLocation": plan.get("installLocation"), "note": str(note)[:300]}
+        with (audit / "uninstalls.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def steam_app_index():
+    """读 Steam 库清单：安装目录 → 名称 + 最后启动时间。拿不到就返回空。"""
+    index = {}
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            steam = Path(str(winreg.QueryValueEx(key, "SteamPath")[0]).replace("/", "\\"))
+    except (OSError, ValueError, IndexError):
+        return index
+    libraries = [steam]
+    try:
+        text = (steam / "steamapps" / "libraryfolders.vdf").read_text(
+            encoding="utf-8", errors="ignore")
+        for value in re.findall(r'"path"\s+"([^"]+)"', text):
+            if re.match(r"^[A-Za-z]:", value):
+                libraries.append(Path(value.replace("\\\\", "\\")))
+    except OSError:
+        pass
+    for library in dict.fromkeys(libraries):
+        try:
+            manifests = list((library / "steamapps").glob("appmanifest_*.acf"))
+        except OSError:
+            continue
+        for manifest in manifests:
+            try:
+                text = manifest.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            fields = dict(re.findall(r'"([^"]+)"\s+"([^"]*)"', text))
+            name = fields.get("name") or ""
+            folder = fields.get("installdir") or ""
+            if not name or not folder:
+                continue
+            last = fields.get("LastPlayed") or "0"
+            path = library / "steamapps" / "common" / folder
+            index[_key_path(path)] = {
+                "name": name,
+                "lastPlayed": int(last) if last.isdigit() else 0,
+                "appid": manifest.stem.split("_")[-1],
+            }
+    return index
+
+
+def _launch_index():
+    """Windows 启动记录（UserAssist）→ 目录最后启动时间。只覆盖通过资源管理器启动的程序。"""
+    try:
+        from app_usage import last_recorded_launches
+        launches = last_recorded_launches()
+    except (ImportError, OSError):
+        return {}
+    mapping = {}
+    for path, stamp in launches.items():
+        current = Path(path)
+        for _ in range(2):          # exe 所在目录、上一级（通常就是安装目录）
+            current = current.parent
+            if len(current.parts) < 3:
+                break
+            key = _key_path(current)
+            mapping[key] = max(mapping.get(key, 0), stamp)
+    return mapping
+
+
+def _app_index(state):
+    """安装位置索引：注册表安装信息 + 应用盘点里的可执行文件路径。"""
+    items = installed_app_index()
+    for app in state.get("applications") or []:
+        raw = str(app.get("path") or "")
+        if not re.match(r"^[A-Za-z]:", raw):
+            continue
+        current = Path(raw)
+        if current.suffix:
+            current = current.parent
+        for _ in range(2):
+            parts = [part for part in str(current).replace("/", "\\").split("\\") if part]
+            if len(parts) < 3:      # 盘根、盘根这类过宽的容器不参与匹配
+                break
+            items.append({"name": str(app.get("name") or ""),
+                          "publisher": str(app.get("publisher") or ""),
+                          "path": _key_path(current), "installDate": ""})
+            current = current.parent
+    items.sort(key=lambda item: -len(item["path"]))
+    return items
+
+
+def _match_app(path, apps):
+    key = _key_path(path)
+    for app in apps:
+        base = app.get("path") or ""
+        if base and (key == base or key.startswith(base + "\\")):
+            return app
+    return None
+
+
+def _looks_like_game(row, app=None):
+    app = app or {}
+    text = " ".join(str(value or "") for value in (
+        row.get("name"), row.get("path"), app.get("name"), app.get("publisher"))).casefold()
+    return any(word in text for word in GAME_HINTS)
+
+
+def _game_label(name):
+    low = str(name or "").casefold()
+    for key, label in GAME_LABELS.items():
+        if key in low:
+            return label
+    return ""
+
+
+def _what_is(row, app, steam_app):
+    name = str(row.get("name") or "")
+    if steam_app:
+        return f"{steam_app['name']}（Steam 应用）"
+    game = _game_label(name)
+    if game:
+        return game
+    if app and app.get("name"):
+        publisher = f"，{app['publisher']}" if app.get("publisher") else ""
+        kind = "游戏" if _looks_like_game(row, app) else "软件"
+        return f"{app['name']}{publisher} —— {kind}的安装/数据目录"
+    purpose = str(row.get("purpose") or "")
+    if purpose and purpose != "一般数据目录":
+        return purpose
+    glossary = NAME_GLOSSARY.get(name.casefold())
+    if glossary:
+        return glossary
+    return (f"「{name}」：未登记的目录（不是通过安装程序装的，"
+            f"可能是便携软件、解压出来的工具或手动整理的数据）")
+
+
+def _change_hint(row, app, steam_app):
+    name = str(row.get("name") or "").casefold()
+    if steam_app:
+        return "直接删目录会破坏 Steam 安装；应该在 Steam 里卸载，重装要重新下载。"
+    if name in SYSTEM_TOP:
+        return ("系统或软件安装容器，不能整体删、也不能整体搬；"
+                "要处理请展开到下面具体的软件/游戏，逐个卸载或搬迁。")
+    if name == "steam":
+        return ("Steam 客户端：卸载前先确认游戏库位置；卸载客户端不会删账号，"
+                "但 steamapps 里的游戏可能一起被删。")
+    if name in SYSTEM_FEATURES:
+        return SYSTEM_FEATURES[name]
+    if name == "users":
+        return ("用户账户容器，不能整体删、也不能整体搬；"
+                "要处理请进入具体账户的桌面/文档/下载或应用数据目录。")
+    if _is_appdata(row.get("path")):
+        return "这是应用数据（配置/缓存），不是安装目录；不要整体删，清理请在对应软件里做。"
+    if _looks_like_game(row, app):
+        return ("直接删目录会让游戏打不开、也无法正常卸载；应走卸载入口。"
+                "重装要重新下载，账号数据通常在服务器、不会丢。")
+    if app and app.get("name"):
+        return "直接删目录会让软件打不开、也无法正常卸载；应走卸载入口，之后可以重装。"
+    purpose = str(row.get("purpose") or "")
+    kind = str(row.get("kind") or "")
+    if kind == "cache" or "缓存" in purpose:
+        return "可删，应用会重新生成；删后第一次启动可能变慢。"
+    if "下载" in purpose:
+        return "删了要重新下载；确认里面没有还要用的安装包或文件。"
+    if "备份" in purpose:
+        return "删掉这份备份就没了；确认另一份可用、或确实不需要再动。"
+    if "笔记" in purpose or "资料" in purpose or "知识" in purpose:
+        return "删了不可恢复；建议先搬迁或另做备份。"
+    if re.search(r"Git|项目|工作区|源码", purpose):
+        return "删除会丢失源码和提交历史；搬迁后需要在编辑器里重新打开。"
+    if "视频" in purpose:
+        return "工程文件删了不可恢复；确认成片已导出、素材另有备份再动。"
+    if kind == "system" or "系统" in purpose:
+        return "系统目录，不要删也不要搬；删了系统可能起不来。"
+    return "用途还没确认，建议先搬迁或保留；确认真实内容后再决定。"
+
+
+def _last_used(row, app, steam_app, launches, now):
+    key = _key_path(row.get("path"))
+    stamp, source = 0, ""
+    if steam_app and steam_app.get("lastPlayed"):
+        stamp, source = steam_app["lastPlayed"], "Steam 启动记录"
+    if (launches.get(key) or 0) > stamp:
+        stamp, source = launches[key], "Windows 启动记录"
+    if stamp:
+        days = max(0, int((now - stamp) // DAY))
+        return {"days": days, "date": time.strftime("%Y-%m-%d", time.localtime(stamp)),
+                "source": source, "kind": "launch",
+                "text": f"{days} 天前启动（{source}）"}
+    if app and re.fullmatch(r"\d{8}", str(app.get("installDate") or "")):
+        raw = app["installDate"]
+        date = f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+        return {"days": None, "date": date, "source": "安装信息", "kind": "install",
+                "text": f"安装于 {date}（注册表只有安装时间，没有使用时间）"}
+    modified = str(row.get("modified") or "")
+    if modified:
+        return {"days": None, "date": modified, "source": "文件改动", "kind": "activity",
+                "text": f"最近有文件改动 {modified}（不代表用过）"}
+    return {"days": None, "date": "", "source": "", "kind": "unknown",
+            "text": "系统没有使用记录，无法判断"}
+
+
+def _inside_items(row, deadline):
+    """列出一级子目录的大小与占比，用有限预算，避免为了解释再扫一遍全盘。"""
+    path = Path(str(row.get("path") or ""))
+    try:
+        if not path.is_dir() or is_link(path.lstat()):
+            return []
+    except OSError:
+        return []
+    budget = min(EXPLAIN_INSIDE_SECONDS, max(0.05, deadline - time.monotonic()))
+    if budget <= 0:
+        return []
+    try:
+        children, _ = inspect_volume(path.drive[:1].upper(), budget, path)
+    except OSError:
+        return []
+    total = row.get("bytes") or sum(child.get("bytes") or 0 for child in children)
+    items = [{"name": child["name"], "bytes": child.get("bytes") or 0,
+              "share": round((child.get("bytes") or 0) / total, 3) if total else 0,
+              "partial": bool(child.get("pending"))}
+             for child in children if (child.get("bytes") or 0) > 0]
+    items.sort(key=lambda item: -item["bytes"])
+    return items[:5]
+
+
+def _no_action_reason(row):
+    if str(row.get("name") or "").casefold() in SYSTEM_TOP:
+        return "系统或软件安装容器，仅展示；具体软件/游戏会单独列出。"
+    if str(row.get("name") or "").casefold() in SYSTEM_FEATURES:
+        return "系统功能/开发工具，仅展示；要关闭请走 Windows 功能或它自己的安装程序。"
+    if _is_appdata(row.get("path")):
+        return "应用数据目录（不是安装目录）：不要整体删；清理请在对应软件的设置里做。"
+    if row.get("kind") == "installed-app":
+        return "已安装软件：确认不用了请走卸载入口，不要直接删目录。"
+    if row.get("pending") or row.get("errors"):
+        return "扫描未完成或部分不可读，无法安全处理，仅展示。"
+    if (row.get("bytes") or 0) < PROPOSAL_MIN:
+        return "未达到处理门槛（小于 1 GiB），仅展示。"
+    return "未识别为可搬迁/可清理类型，仅展示；可展开看里面是什么。"
+
+
+def _children_of(path, disk, seconds):
+    """列一层的子项（含文件）与大小，限时扫描，读不完标 partial。"""
+    try:
+        rows, _ = inspect_volume((disk or "").upper(), seconds, Path(path))
+    except (OSError, ValueError):
+        return []
+    items = [{"name": row["name"], "bytes": row.get("bytes") or 0,
+              "dir": bool(row.get("directory")), "partial": bool(row.get("pending"))}
+             for row in rows if (row.get("bytes") or 0) > 0]
+    items.sort(key=lambda item: -item["bytes"])
+    return items
+
+
+def build_tree(row, deadline):
+    """两层目录树：大目录里到底谁占的。只读、限时、限节点数，不再全盘扫。"""
+    total = row.get("bytes") or 0
+    budget = min(TREE_SECONDS, max(0.1, deadline - time.monotonic()))
+    items = _children_of(row["path"], row.get("disk"), budget)[:TREE_CHILDREN]
+    for item in items:
+        item["share"] = min(1.0, round(item["bytes"] / total, 3)) if total else 0
+    for item in [i for i in items if i["dir"] and i["bytes"] >= TREE_NEST_MIN][:TREE_NEST_COUNT]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.2:
+            break
+        kids = _children_of(Path(row["path"]) / item["name"], row.get("disk"),
+                            min(0.6, remaining / 3))[:TREE_KIDS]
+        for kid in kids:
+            kid["share"] = min(1.0, round(kid["bytes"] / item["bytes"], 3)) if item["bytes"] else 0
+        item["kids"] = kids
+    return items
+
+
+def annotate_found(state, total_seconds=EXPLAIN_TOTAL_SECONDS):
+    """给每个扫描项补上「是什么 / 里面有什么 / 动了会怎样 / 多久没用」。"""
+    apps = _app_index(state)
+    steam = steam_app_index()
+    launches = _launch_index()
+    now = time.time()
+    rows = [row for row in state.get("found", []) if row.get("path")]
+    rows.sort(key=lambda row: -(row.get("bytes") or 0))
+    deadline = time.monotonic() + max(2, total_seconds)
+    tree_deadline = time.monotonic() + max(3, total_seconds * 0.8)
+    budgeted = 0
+    tree_rows = 0
+    proposal_ids = {prop.get("id") for prop in state.get("proposals", [])}
+    for row in rows:
+        path = str(row.get("path") or "")
+        appdata = _is_appdata(path)
+        app = None if appdata else _match_app(path, apps)
+        steam_app = None if appdata else steam.get(_key_path(path))
+        row["explain"] = {
+            "what": _what_is(row, app, steam_app),
+            "inside": [],
+            "ifChange": _change_hint(row, app, steam_app),
+        }
+        used = _last_used(row, app, steam_app, launches, now)
+        row["lastUsed"] = used
+        row["recent"] = used.get("kind") == "launch" and (used.get("days") or 0) <= RECENT_DAYS
+        # 大目录先往下看一眼：两层树，回答"这 100 GiB 到底是谁占的"；
+        # 树已经算过就直接复用，"里面"不必再扫一遍。
+        tree = []
+        if (row.get("directory") and (row.get("bytes") or 0) >= TREE_MIN_BYTES
+                and tree_rows < TREE_ROWS and time.monotonic() < tree_deadline):
+            tree = build_tree(row, tree_deadline)
+            tree_rows += 1
+            if tree:
+                row["tree"] = tree
+        if (row.get("directory") and (row.get("bytes") or 0) >= EXPLAIN_INSIDE_MIN
+                and budgeted < EXPLAIN_INSIDE_LIMIT and time.monotonic() < deadline):
+            row["explain"]["inside"] = (
+                [{key: item.get(key) for key in ("name", "bytes", "share", "partial")}
+                 for item in tree[:5]] if tree else _inside_items(row, deadline))
+            budgeted += 1
+        if row["id"] not in proposal_ids and row.get("kind") != "system":
+            row.setdefault("actionHint", _no_action_reason(row))
+
+
+GENERIC_APP_NAMES = {"microsoft", "tencent", "epic games", "windows kits", "wsl",
+                     "program files", "program files (x86)", "common files"}
+SYSTEM_FEATURES = {
+    "wsl": "Windows 的 Linux 子系统（系统功能），不要删目录；要在“启用或关闭 Windows 功能”里关闭。",
+    "windows kits": "Windows SDK 开发工具包，属于开发环境；不需要时用它的安装程序卸载。",
+}
+
+
+def add_installed_app_proposals(state, index=None):
+    """把已安装的软件/游戏摆上待办：附带官方卸载方案，能代跑；不直接删目录。"""
+    apps = _app_index(state)
+    index = _uninstall_index() if index is None else index
+    steam = steam_app_index()
+    existing = {prop.get("id") for prop in state.get("proposals", [])}
+    added = 0
+    for row in state.get("found", []):
+        if row.get("kind") != "installed-app" or row.get("id") in existing:
+            continue
+        if (row.get("bytes") or 0) < 512 * 1024 ** 2:
+            continue
+        location = _key_path(row.get("path"))
+        if not location:
+            continue
+        if str(row.get("name") or "").casefold() in GENERIC_APP_NAMES:
+            continue
+        parts = [part for part in str(row.get("path") or "").replace("/", "\\").split("\\") if part]
+        if len(parts) <= 2:          # Program Files 容器本身不生成卸载建议
+            continue
+        used = row.get("lastUsed") or {}
+        if used.get("kind") == "launch" and (used.get("days") if used.get("days") is not None else 999) <= RECENT_DAYS:
+            continue
+        plan = uninstall_plan(row, index, steam)
+        if not plan:
+            # 找不到可信的卸载登记：不给"卸载"按钮，只在全部发现里说明清楚。
+            if str(row.get("name") or "").casefold() == "steam":
+                row.setdefault("actionHint", "Steam 客户端：游戏在 Steam 里管理；"
+                                             "不建议卸载客户端，会连带影响已装游戏。")
+            else:
+                row.setdefault("actionHint", "系统里没有可用的卸载登记，只能手动卸载："
+                                             "Windows 设置 › 应用 › 已安装的应用。")
+            continue
+        explain = row.get("explain") or {}
+        size = (row.get("bytes") or 0) / 1024 ** 3
+        publisher = f"，{plan['publisher']}" if plan.get("publisher") else ""
+        version = (f" {plan['version']}" if plan.get("version")
+                   and plan["version"] not in plan["name"] else "")
+        if plan["method"] == "manual":
+            platform_name = plan.get("platform") or "它的官方启动器"
+            mode = f"由 {platform_name} 托管，只能给你正确做法"
+            impact = plan.get("hint") or "请用官方卸载入口处理，不要直接删目录。"
+            summary = (f"{plan['name']}，{size:.1f} GiB。由 {platform_name} 托管，"
+                       f"系统里没有可代跑的卸载程序，需要在那边卸载。")
+        else:
+            mode = ("静默完成，无需你操作" if plan["silentAvailable"]
+                    else ("打开 Steam 的卸载确认窗口" if plan["method"] == "steam"
+                          else "打开官方卸载向导，需要你点确认"))
+            impact = ((explain.get("ifChange") or "直接删目录会导致软件无法正常卸载。")
+                      + " 卸载只移除程序本体和注册表登记；你的文档、存档和应用配置会保留。")
+            summary = (f"{plan['name']}{version}{publisher}，{size:.1f} GiB。"
+                       f"由它的官方卸载程序完成（{mode}），不直接删目录。")
+        state["proposals"].append({
+            "id": row["id"], "action": "uninstall", "auto": False, "estimate": row["bytes"],
+            "recommendation": summary,
+            "impact": impact,
+            "target": "Windows 设置 › 应用 › 已安装的应用；找到该软件后点卸载",
+            "uninstall": plan,
+        })
+        existing.add(row["id"])
+        added += 1
+    return added
+
+
+def _last_used_evidence(state, row):
+    """按目录名/路径匹配应用盘点，给出最后使用时间证据。"""
+    name = str(row.get("name") or "").casefold()
+    path = str(row.get("path") or "").casefold()
+    for app in state.get("applications") or []:
+        app_name = str(app.get("name") or "").casefold()
+        if not app_name or len(app_name) < 3:
+            continue
+        if app_name in path or app_name in name or (len(name) >= 3 and name in app_name):
+            days = app.get("recordedDays")
+            if days is not None:
+                return f"Windows 记录上次使用在 {days} 天前"
+            return "Windows 无最近启动记录，可能长期未用（也可能只在后台运行）"
+    return None
+
+
+def _sample_fingerprints(root, limit=40):
+    """采样目录中最多 limit 个文件的指纹。只读、跳过符号链接，控制开销。"""
+    fingerprints = set()
+    total = 0
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [d for d in dirnames
+                           if not (Path(dirpath) / d).is_symlink()]
+            for name in filenames:
+                total += 1
+                if len(fingerprints) >= limit:
+                    continue
+                path = Path(dirpath) / name
+                try:
+                    if path.is_symlink():
+                        continue
+                    size = path.stat().st_size
+                    digest = hashlib.blake2b(digest_size=8)
+                    digest.update(str(size).encode("ascii"))
+                    with path.open("rb") as handle:
+                        digest.update(handle.read(8192))
+                        if size > 16384:
+                            handle.seek(-8192, os.SEEK_END)
+                            digest.update(handle.read(8192))
+                    fingerprints.add(digest.digest())
+                except OSError:
+                    continue
+            if len(fingerprints) >= limit and total >= limit * 4:
+                break
+    except OSError:
+        pass
+    return total, fingerprints
+
+
+def _latest_file_date(path, max_files=4000):
+    """返回目录内最新文件的日期 YYYY-MM-DD（跳过 node_modules/.git），只读。"""
+    newest = 0
+    count = 0
+    for root, dirs, files in os.walk(path, followlinks=False):
+        dirs[:] = [d for d in dirs if d.casefold() not in ("node_modules", ".git")]
+        for name in files:
+            try:
+                modified = os.stat(os.path.join(root, name)).st_mtime
+                if modified > newest:
+                    newest = modified
+            except OSError:
+                continue
+            count += 1
+        if count >= max_files:
+            break
+    from datetime import datetime
+    return datetime.fromtimestamp(newest).strftime("%Y-%m-%d") if newest else None
+
+
+def _family_key(name):
+    """把 FoxWrite-V041-Workspace / FoxWrite-IflyTek-Test 归为同一家族 FoxWrite。"""
+    parts = re.split(r"[-_\s]+", str(name).strip())
+    if not parts or len(parts[0]) < 3:
+        return None
+    key = parts[0].casefold()
+    # desktop / cache 这类通用名不构成"同类项目"，避免误判新旧
+    if key in {"desktop", "cache", "temp", "tmp", "appdata", "backup", "test", "www"}:
+        return None
+    return key
+
+
+def _git_last_commit(path, timeout=5):
+    """只读查询目录 git 最后提交时间 YYYY-MM-DD；非 git 或无提交返回 None。"""
+    if not (Path(path) / ".git").exists():
+        return None
+    try:
+        result = subprocess.run(["git", "-C", str(path), "log", "-1", "--format=%ci"],
+                                capture_output=True, text=True, timeout=timeout, errors="replace")
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()[:10]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _classify_stale_role(row, newest_row, sample_limit=40):
+    """根据内容相似度 + git 活跃度 + 目录结构，给出旧版本的证据和分档结论。
+
+    返回 (level, evidence)：level 为 high/medium/low，evidence 是可直接展示的依据。
+    """
+    path = str(row.get("path") or "")
+    newest_path = str(newest_row.get("path") or "")
+    _, fp_old = _sample_fingerprints(path, sample_limit)
+    _, fp_new = _sample_fingerprints(newest_path, sample_limit)
+    union = len(fp_old | fp_new)
+    ratio = len(fp_old & fp_new) / union if union else 0
+    git_date = _git_last_commit(path)
+    newest_git = _git_last_commit(newest_path)
+    try:
+        top_items = [p.name.casefold() for p in list(Path(path).iterdir())[:12]]
+    except OSError:
+        top_items = []
+    has_test_marks = any(k in top_items for k in ("evidence", "fixtures", "program", "stub-mode.txt"))
+    has_backup = any("backup" in item for item in top_items)
+
+    evidence = [f"内容采样与主线相似度 {int(ratio*100)}%"]
+    if git_date:
+        evidence.append(f"git 最后提交 {git_date}")
+    else:
+        evidence.append("git 不活跃或无提交记录")
+    if newest_git:
+        evidence.append(f"主线 git 活跃至 {newest_git}")
+    if has_test_marks:
+        evidence.append("目录是测试证据/日志（evidence、fixtures）")
+    if has_backup:
+        evidence.append("含备份数据目录")
+    # 目录结构与主线相似（同名文件多）也是旧副本的佐证
+    try:
+        newest_top = {p.name.casefold() for p in list(Path(newest_path).iterdir())[:12]}
+        common_top = len(set(top_items) & newest_top)
+        if common_top >= 5:
+            evidence.append(f"顶层结构有 {common_top} 项与主线同名")
+    except OSError:
+        common_top = 0
+
+    # 相似度较高、且主线 git 明显更新鲜 → 最可能是被取代的旧副本
+    if ratio >= 0.2 and newest_git and (not git_date or git_date < newest_git):
+        return "high", "；".join(evidence) + "。较像被主线取代的旧副本，可优先考虑迁移或删除"
+    # 内容是测试/日志/备份，与主线不同 → 独立数据，删前需确认结论已归档
+    if has_test_marks or has_backup or ratio < 0.1:
+        return "medium", "；".join(evidence) + "。与主线内容不同，更像独立测试或备份数据，确认无用后再删"
+    return "low", "；".join(evidence) + "。证据不足，建议保留或先迁移"
+
+
+def compare_project_families(state, stale_days=14):
+    """对比同类项目的新旧程度，标记旧版本。只标注、不自动删除。"""
+    rows = {r["id"]: r for r in state.get("found", [])}
+    families = {}
+    for prop in state.get("proposals", []):
+        if prop.get("action") not in ("migrate", "app-clean", "delete"):
+            continue
+        row = rows.get(prop.get("id"))
+        if not row or not row.get("directory"):
+            continue
+        key = _family_key(row.get("name"))
+        if not key or (row.get("bytes") or 0) < 64 * 1024**2:
+            continue
+        families.setdefault(key, []).append((prop, row))
+
+    now = time.time()
+    compared = []
+    for key, items in families.items():
+        if len(items) < 2:
+            continue
+        dated = []
+        for prop, row in items:
+            latest = _latest_file_date(str(row.get("path") or ""))
+            dated.append({"prop": prop, "row": row, "date": latest})
+        dated.sort(key=lambda x: x["date"] or "", reverse=True)
+        newest = dated[0]
+        for item in dated[1:]:
+            date = item["date"]
+            days = None
+            if date:
+                try:
+                    from datetime import datetime
+                    days = int((now - datetime.strptime(date, "%Y-%m-%d").timestamp()) / DAY)
+                except (ValueError, OSError):
+                    days = None
+            if days is None or days < stale_days:
+                continue
+            prop = item["prop"]
+            level, detail = _classify_stale_role(item["row"], newest["row"])
+            note = (f"同组「{key}」中最新的是 {newest['row'].get('name')}（{newest['date'] or '未知'}），"
+                    f"这一项最后改动 {date}（约 {days} 天前）。{detail}。删除不可逆，请核实后再决定。")
+            compared.append({"family": key, "name": item["row"].get("name"),
+                             "path": item["row"].get("path"), "date": date,
+                             "days": days, "newer": newest["row"].get("name"),
+                             "level": level, "note": note})
+    # 幂等：重新生成页面时清空旧标记，避免提示重复叠加
+    for prop in state.get("proposals", []):
+        prop["staleHints"] = []
+    for row in state.get("found", []):
+        row.pop("oldVersion", None)
+        row.pop("staleLevel", None)
+    for item in compared:
+        next(p for p in state["proposals"]
+             if str((rows.get(p.get("id")) or {}).get("path") or "").casefold()
+             == str(item["path"] or "").casefold()).setdefault("staleHints", []).append(item["note"])
+        for row in state.get("found", []):
+            if str(row.get("path") or "").casefold() == str(item["path"] or "").casefold():
+                row["oldVersion"] = True
+                row["staleLevel"] = item["level"]
+    state["staleProjects"] = compared
+
+
+def find_duplicate_groups(state, sample_limit=40, max_dirs=30):
+    """对大目录做采样比对，找出内容高度相似的目录组（疑似重复，需用户核实）。"""
+    rows = {r["id"]: r for r in state.get("found", [])}
+    candidates = []
+    for prop in state.get("proposals", []):
+        if prop.get("action") != "migrate" or prop.get("containedIn"):
+            continue
+        row = rows.get(prop.get("id"))
+        if row and row.get("directory") and (row.get("bytes") or 0) >= 64 * 1024**2:
+            candidates.append((prop, row))
+    candidates = candidates[:max_dirs]
+    fingerprints = {}
+    for prop, row in candidates:
+        _, fp = _sample_fingerprints(str(row.get("path") or ""), sample_limit)
+        if fp:
+            fingerprints[prop["id"]] = fp
+
+    groups = []
+    ids = list(fingerprints)
+    for index, first in enumerate(ids):
+        for second in ids[index + 1:]:
+            path_a = str(rows[first].get("path") or "").rstrip("\\").casefold()
+            path_b = str(rows[second].get("path") or "").rstrip("\\").casefold()
+            if path_a.startswith(path_b + "\\") or path_b.startswith(path_a + "\\"):
+                continue
+            set_a, set_b = fingerprints[first], fingerprints[second]
+            common = len(set_a & set_b)
+            union = len(set_a | set_b)
+            ratio = common / union if union else 0
+            if common >= 2 and ratio >= 0.5:
+                row_a, row_b = rows[first], rows[second]
+                note = (f"与 {row_b.get('path')} 有 {common} 个采样文件内容相同"
+                        f"（相似度约 {int(ratio*100)}%），可能是不同版本或备份，请核实后再决定")
+                groups.append({
+                    "a": row_a.get("path"), "b": row_b.get("path"),
+                    "matched": common, "sampled": max(len(set_a), len(set_b)),
+                    "ratio": round(ratio, 2), "note": note,
+                })
+                note_b = (f"与 {row_a.get('path')} 有 {common} 个采样文件内容相同"
+                          f"（相似度约 {int(ratio*100)}%），请核实后再决定")
+                next(p for p in state["proposals"] if p["id"] == first).setdefault(
+                    "duplicateHints", []).append(note)
+                next(p for p in state["proposals"] if p["id"] == second).setdefault(
+                    "duplicateHints", []).append(note_b)
+    state["duplicateGroups"] = groups
+    if groups:
+        state.setdefault("warnings", []).append(
+            "内容查重采用采样比对，只作线索提示，不能替代逐文件核实。")
+
+
+def add_decision_evidence(state):
+    """给每条建议附上判断依据：Git 状态、最后使用时间、最后修改时间。"""
+    rows = {r["id"]: r for r in state.get("found", [])}
+    for prop in state.get("proposals", []):
+        row = rows.get(prop.get("id"))
+        if not row or not row.get("directory"):
+            continue
+        evidence = []
+        git_ev = _git_evidence(str(row.get("path") or ""))
+        if git_ev:
+            evidence.append(git_ev)
+        used_ev = (row.get("lastUsed") or {}).get("text") or _last_used_evidence(state, row)
+        if used_ev:
+            evidence.append(used_ev)
+        modified = row.get("modified")
+        if modified:
+            evidence.append("最后修改 " + str(modified))
+        if evidence:
+            prop["evidence"] = evidence
+            prop["impact"] = (prop.get("impact") or "") + " 判断依据：" + "；".join(evidence) + "。"
 
 
 def add_review(state, source):
@@ -1762,6 +3684,170 @@ def migrate_target(state, row, proposal):
     return str(destination)
 
 
+# ── v1.5.8 执行侧工具：只做诊断与就地删除，不把失败升级成别的手段 ──
+def _free_of(disk):
+    """读某一盘当前可用字节数；读不到返回 0。"""
+    try:
+        for row in disk_rows():
+            if str(row.get("disk") or "").upper() == str(disk or "").upper() and "free" in row:
+                return int(row["free"])
+    except Exception:
+        return 0
+    return 0
+
+
+def _dir_bytes(root, limit_files=200000):
+    """统计目录当前占用（逻辑值）。返回 (bytes, truncated)。"""
+    total, seen, truncated = 0, 0, False
+    for dirpath, _dirnames, filenames in os.walk(str(root), onerror=lambda exc: None):
+        for name in filenames:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                continue
+            seen += 1
+            if seen >= limit_files:
+                return total, True
+    return total, truncated
+
+
+def _is_reparse(entry):
+    try:
+        return bool(entry.stat(follow_symlinks=False).st_file_attributes & REPARSE)
+    except (OSError, AttributeError):
+        return False
+
+
+def _remove_tree_no_follow(root):
+    """删除目录，但不跟随联接点/符号链接：只移除链接本身，指向的外部数据保持完好。
+
+    只做一次尝试。失败立即返回原因和剩余情况，不换成其它删除手段。
+    返回 (ok, reason, links)。
+    """
+    links, failures, dirs = 0, [], []
+    stack = [str(root)]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError as exc:
+            failures.append(f"{current}: {exc}")
+            continue
+        for entry in entries:
+            try:
+                if _is_reparse(entry) or entry.is_symlink():
+                    links += 1
+                    if entry.is_dir(follow_symlinks=False):
+                        os.rmdir(entry.path)      # 联接点按链接移除，不进目标
+                    else:
+                        os.unlink(entry.path)
+                elif entry.is_dir(follow_symlinks=False):
+                    dirs.append(entry.path)
+                    stack.append(entry.path)
+                else:
+                    os.unlink(entry.path)
+            except OSError as exc:
+                failures.append(f"{entry.path}: {exc}")
+    for directory in reversed(dirs):
+        try:
+            os.rmdir(directory)
+        except OSError as exc:
+            failures.append(f"{directory}: {exc}")
+    try:
+        os.rmdir(str(root))
+    except OSError as exc:
+        failures.append(f"{root}: {exc}")
+    ok = not Path(root).exists()
+    return ok, "" if ok else ("；".join(failures[:3]) or "目录仍然存在"), links
+
+
+PATCH_FILE_EXT = {".yjwjp", ".patch", ".pkg", ".diff", ".delta"}
+PATCH_EXE_RE = re.compile(r"patch[_-]?\d+[_-]?\d+", re.I)
+GAME_PATCH_DIRS = {"patch", "patchdata", "updatefile", "updatefiles", "downloading"}
+PATCH_BUSY_RE = re.compile(r"\.(part|tmp|download|crdownload|!ut)$", re.I)
+GAME_PATCH_MIN_BYTES = 256 * 1024 ** 2
+# 卸载等待下限（测试可调小；生产保持 60s，避免卸载器刚启动就判失败）
+UNINSTALL_POLL_MIN_SECONDS = 60
+
+
+def game_patch_still_valid(row):
+    """执行前复核补丁清单：文件仍在、大小未变、目录里没有下载中的临时文件，
+    并且目录内没有出现非补丁文件（防止目录已被游戏改作他用）。"""
+    files = row.get("patchFiles") or []
+    root = Path(str(row.get("path") or ""))
+    if not files or not root.is_dir():
+        return False
+    recorded = {str(item.get("name") or "") for item in files}
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if not entry.is_file():
+                    return False
+                if PATCH_BUSY_RE.search(entry.name):
+                    return False
+                if entry.name not in recorded:
+                    return False
+    except OSError:
+        return False
+    for item in files:
+        candidate = root / str(item.get("name") or "")
+        try:
+            info = candidate.stat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_size != item.get("bytes"):
+            return False
+    return True
+
+
+def detect_game_patch(install_root):
+    """在一个已安装游戏目录里找"打完的旧更新包"子目录。
+
+    只返回证据：目录、匹配文件清单、总大小。是否可清理由 _may_delete 与样本验收决定。
+    """
+    found = []
+    root = Path(str(install_root or ""))
+    if not root.is_dir():
+        return found
+    try:
+        candidates = [d for d in root.iterdir()
+                      if d.is_dir() and not _is_reparse_dir(d)
+                      and d.name.casefold() in GAME_PATCH_DIRS]
+    except OSError:
+        return found
+    for directory in candidates:
+        files, total, ok = [], 0, True
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not entry.is_file():
+                        continue
+                    name = entry.name
+                    if PATCH_BUSY_RE.search(name):
+                        continue          # 下载中的临时文件：说明正在更新，仍可识别，后续由复核拦下
+                    suffix = Path(name).suffix.casefold()
+                    if not (suffix in PATCH_FILE_EXT
+                            or (suffix == ".exe" and PATCH_EXE_RE.search(name))):
+                        ok = False
+                        break
+                    info = entry.stat()
+                    files.append({"name": name, "bytes": info.st_size})
+                    total += info.st_size
+        except OSError:
+            continue
+        if ok and files and total >= GAME_PATCH_MIN_BYTES:
+            found.append({"path": str(directory), "files": files, "bytes": total})
+    return found
+
+
+def _is_reparse_dir(path):
+    try:
+        info = Path(path).lstat()
+        return bool(getattr(info, "st_file_attributes", 0) & REPARSE)
+    except OSError:
+        return True
+
+
 def apply_selection(directory, state, source):
     choice = load(source)
     fields = [state.get(k) for k in ("runId", "revision", "proposals", "found")]
@@ -1811,45 +3897,131 @@ def apply_selection(directory, state, source):
         action = decision["action"]
         entry = {"id": row["id"], "name": row["name"], "disk": row["disk"], "action": action}
         if state.get("simulation"):
-            entry.update(status="完成", note="模拟处理完成，磁盘数据为虚拟样例。")
+            entry.update(status="完成", statusKey="done", note="模拟处理完成，磁盘数据为虚拟样例。")
+        elif action in ("keep", "review"):
+            entry.update(status="本轮跳过", statusKey="skipped",
+                         note="按你的选择保留，未做任何改动。")
         elif action == "recycle":
             try:
                 if (recycle_bin(row["disk"]) != proposal["observed"]
                         or recycle_inventory(row["disk"], account_sid())[0] != row["fingerprint"]):
                     raise OSError("回收站内容已变化，需要重新排查。")
+                free_before = _free_of(row["disk"])
                 empty_recycle(row["disk"])
                 remaining = recycle_bin(row["disk"])
+                free_after = _free_of(row["disk"])
+                gained = max(0, free_after - free_before)
                 entry.update(status="完成" if not remaining["count"] else "有残留",
-                             note=f"复核剩余 {remaining['count']} 项")
+                             statusKey="done" if not remaining["count"] else "partial",
+                             scannedBytes=proposal.get("estimate") or 0,
+                             freedBytes=gained,
+                             note=(f"复核剩余 {remaining['count']} 项；"
+                                   f"该盘可用空间 +{gained/1024**3:.2f} GiB"
+                                   f"（同时段其它程序写入会带来少量噪声）"))
             except Exception as exc:
-                entry.update(status="未确认完成", note=str(exc))
+                entry.update(status="未确认完成", statusKey="failed", note=str(exc))
         elif action == "migrate":
             try:
                 effective = {**proposal, "targetPath": decision["targetPath"],
                              "targetDisk": decision["targetDisk"]}
                 moved = migrate_target(state, row, effective)
-                entry.update(status="完成", note=f"已迁移到 {moved}。" + proposal.get("impact", ""))
+                entry.update(status="完成", statusKey="done",
+                             note=f"已迁移到 {moved}。" + proposal.get("impact", ""))
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                entry.update(status="未确认完成", note=str(exc))
-        elif action == "delete":
-            # 用户主动选择的永久删除：再次确认路径安全后执行，失败不强行继续。
+                entry.update(status="未确认完成", statusKey="failed", note=str(exc))
+        elif action in ("delete", "game-patch"):
+            # 按回执里用户选定的处置方式执行：回收站就是回收站，失败保留原文件，
+            # 绝不因为"删不干净"而擅自升级成永久删除。
+            manifest = None
+            target = None
+            before_bytes = 0
             try:
                 target = Path(row["path"])
-                if not _can_delete(row):
+                if not _may_delete(row):
                     raise ValueError("该目录不在允许直接清理的范围内。")
                 if not target.exists():
-                    raise ValueError("目录已不存在，可能已被移动或删除。")
+                    # 断点续跑：上一轮可能已经处理过，按"已处理"记账，不重复报失败。
+                    entry.update(status="完成", statusKey="done", method="already-gone",
+                                 scannedBytes=row.get("bytes") or 0, freedBytes=0,
+                                 note="目录已不存在，按「已处理」登记（可能是上一轮已完成或你手动移走了）。")
+                    entries.append(entry)
+                    continue
                 ordinary_path(target)
-                freed = row.get("bytes") or 0
-                shutil.rmtree(target)
-                if target.exists():
-                    raise OSError("删除后目录仍然存在，未确认完成。")
-                entry.update(status="完成",
-                             note=f"已永久删除该目录（原占用 {freed/1024**3:.2f} GiB），不可恢复。")
+                if action == "game-patch" and not game_patch_still_valid(row):
+                    raise ValueError("补丁文件已变化或可能正在更新，本轮未处理；请重新排查后再决定。")
+                disposition = decision.get("disposition") or "legacy"
+                before_bytes, _ = _dir_bytes(target)
+                manifest = prepare_delete_manifest(
+                    directory, state, row, note=proposal.get("recommendation") or "")
+                if disposition == "recycle":
+                    if len(str(target)) > RECYCLE_PATH_LIMIT:
+                        raise OSError(
+                            f"路径长度 {len(str(target))} 超过 {RECYCLE_PATH_LIMIT} 字符，"
+                            "Windows 回收站无法可靠处理；已保留原文件，未改为永久删除。"
+                            "如确认不再需要，可改选「永久删除」。")
+                    if before_bytes > RECYCLE_MAX_BYTES:
+                        raise OSError(
+                            f"体积 {before_bytes/1024**3:.2f} GiB 超过回收站可靠上限 "
+                            f"{RECYCLE_MAX_BYTES/1024**3:.0f} GiB；已保留原文件，未改为永久删除。"
+                            "确认不再需要时可改选「永久删除」。")
+                    if not move_to_recycle_bin(target):
+                        raise OSError("回收站操作失败，已保留原文件（未改为永久删除）。")
+                    method = "recycle"
+                    note = "已移入回收站，可按原位置还原；清空回收站后才真正释放空间"
+                elif disposition == "permanent":
+                    ok, reason, links = _remove_tree_no_follow(target)
+                    if not ok:
+                        raise OSError(f"永久删除未完成：{reason}")
+                    method = "permanent"
+                    note = ("已永久删除、不可恢复；删除清单已存档"
+                            + (f"；联接点/符号链接 {links} 个仅移除链接本身" if links else ""))
+                else:
+                    # 旧回执（没有 disposition）：保持 v1.5.7 的行为，先回收站、不可用才永久删。
+                    if before_bytes <= RECYCLE_MAX_BYTES and move_to_recycle_bin(target):
+                        method = "recycle"
+                        note = "已移入回收站，可按原位置还原；清空回收站后才真正释放空间"
+                    else:
+                        ok, reason, links = _remove_tree_no_follow(target)
+                        if not ok:
+                            raise OSError(f"删除未完成：{reason}")
+                        method = "permanent"
+                        note = "已永久删除、不可恢复（旧回执未指定处置方式）"
+                finish_delete_manifest(manifest, method, "完成", note)
+                entry.update(status="完成", statusKey="done", manifest=str(manifest), method=method,
+                             scannedBytes=before_bytes, freedBytes=before_bytes,
+                             note=f"{note}（原占用 {before_bytes/1024**3:.2f} GiB）。清单：{manifest}")
             except (OSError, ValueError) as exc:
-                entry.update(status="未确认完成", note=str(exc))
+                left = 0
+                try:
+                    if target is not None and target.exists():
+                        left, _ = _dir_bytes(target)
+                except OSError:
+                    left = 0
+                removed = max(0, before_bytes - left)
+                if manifest:
+                    finish_delete_manifest(manifest, "partial" if removed else "failed",
+                                           "部分完成" if removed else "未完成", str(exc))
+                if removed:
+                    entry.update(status="部分完成", statusKey="partial", manifest=str(manifest or ""),
+                                 scannedBytes=before_bytes, removedBytes=removed, leftBytes=left,
+                                 note=f"已删除 {removed/1024**3:.2f} GiB，剩余 {left/1024**3:.2f} GiB：{exc}")
+                else:
+                    entry.update(status="未确认完成", statusKey="failed",
+                                 scannedBytes=before_bytes, leftBytes=left, note=str(exc))
+        elif action == "uninstall":
+            # 代跑官方卸载程序：先把方案再核一遍，再执行；失败不重试、不删目录。
+            try:
+                result = execute_uninstall(proposal.get("uninstall") or {})
+                entry.update(status=result["status"], statusKey=result.get("statusKey", "done"),
+                             note=result["note"])
+                for key in ("beforeBytes", "afterBytes", "reducedBytes", "registryGone"):
+                    if key in result:
+                        entry[key] = result[key]
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                entry.update(status="未确认完成", statusKey="failed", note=str(exc))
         else:
-            entry.update(status="待 WorkBuddy 打开指定入口", note=proposal["target"])
+            entry.update(status="待 WorkBuddy 打开指定入口", statusKey="manual",
+                         note=proposal["target"])
         entries.append(entry)
     deep = {"before": before, "selected": ids, "entries": entries,
             "after": task_sample(state)}
@@ -1945,11 +4117,24 @@ ACTION_LABEL = {"recycle": "清空回收站", "recycle-review": "清空回收站
                 "uninstall": "卸载应用", "app-clean": "应用内清理", "system": "系统调整",
                 "read-space": "读取空间"}
 STATUS_COLOR = {"完成": "#0f766e", "有残留": "#b45309", "未确认完成": "#b91c1c",
+                "待你手动完成": "#b45309",
                 "待 WorkBuddy 打开指定入口": "#1d4ed8"}
 
 
 def _gb(value):
     return f"{value / 1024 ** 3:.2f}"
+
+
+# v1.5.9：小于 50 MiB 的差值属于采样噪声（其它程序同时写盘），报告里显示为"无变化"而不是负数。
+REPORT_NOISE_BYTES = 50 * 1024 ** 2
+
+
+def _denoise(value):
+    try:
+        value = value or 0
+    except TypeError:
+        return 0
+    return 0 if abs(value) < REPORT_NOISE_BYTES else value
 
 
 def _signed_gb(value):
@@ -2020,6 +4205,25 @@ def daily_totals(state, directory, final):
     return totals, cutoff.date().isoformat()
 
 
+def _status_key(entry):
+    """统一状态口径：新记录用 statusKey，旧记录按文字回退，保证旧报告仍可读。"""
+    key = str(entry.get("statusKey") or "")
+    if key:
+        return key
+    status = str(entry.get("status") or "")
+    if status == "完成":
+        return "done"
+    if status in ("有残留", "部分完成"):
+        return "partial"
+    if status == "未确认完成":
+        return "failed"
+    if status in ("本轮跳过", "已提供入口"):
+        return "skipped"
+    if status.startswith("待"):
+        return "manual"
+    return "other"
+
+
 def report_data(state, directory):
     final = _round_sample(state)
     start = state.get("created") or final
@@ -2027,7 +4231,8 @@ def report_data(state, directory):
     daily, report_date = daily_totals(state, directory, final)
     start_vol, final_vol = _volumes(start), _volumes(final)
     disks = [d for d in state.get("targets", []) if d in final_vol]
-    this_round = sum(final_vol[d]["free"] - start_vol.get(d, final_vol[d])["free"] for d in disks)
+    this_round = _denoise(sum(final_vol[d]["free"] - start_vol.get(d, final_vol[d])["free"]
+                              for d in disks))
     entries = [entry for batch in batches for entry in batch.get("entries", [])]
     selected = {item for batch in batches for item in batch.get("selected", [])}
     found = {row["id"]: row for row in state.get("found", [])}
@@ -2046,14 +4251,19 @@ def report_data(state, directory):
         "finish_reason": state.get("finishReason"),
         "basic_done": basic_done, "basic_bytes": basic_bytes,
         "basic_groups": [g for g in (state.get("basic") or {}).get("groups", []) if g.get("done")],
-        "done": sum(1 for e in entries if e.get("status") == "完成"),
-        "warn": sum(1 for e in entries if e.get("status") in ("有残留", "未确认完成")),
-        "manual": sum(1 for e in entries if str(e.get("status", "")).startswith("待 WorkBuddy")),
+        "done": sum(1 for e in entries if _status_key(e) == "done"),
+        "partial": sum(1 for e in entries if _status_key(e) == "partial"),
+        "warn": sum(1 for e in entries if _status_key(e) in ("partial", "failed")),
+        "manual": sum(1 for e in entries if _status_key(e) in ("manual", "pending")),
+        "skipped": sum(1 for e in entries if _status_key(e) == "skipped"),
+        "scannedLogical": sum(int(e.get("scannedBytes") or 0) for e in entries),
+        "executedBytes": sum(int(e.get("freedBytes") or e.get("removedBytes") or 0)
+                             for e in entries),
     }
 
 
 def render_report(data):
-    big = _signed_gb(data["daily"])
+    big = _signed_gb(_denoise(data["daily"]))
     big_width = len(big) * 49
     sub = f"{data['report_date']} · 截至本报告的清理实测合计"
     kind = "今日累计净变化"
@@ -2062,7 +4272,8 @@ def render_report(data):
     receipt_caption = f'{data["batches"]} 批处理结果' if data["batches"] else (
         "本次未提交深度清理" if data["finish_reason"] == "no-selection" else "逐项执行结果")
     measurement_note = ("本图使用演示数据，未操作真实磁盘。" if data["simulation"] else
-                        "本轮为任务开始至最后一批复核的可用空间差，可能包含后台写入影响。")
+                        "本轮为任务开始至最后一批复核的可用空间差，可能包含后台写入影响；"
+                        "±0.05 GiB 以内视为无变化。")
     meta = f"本次任务 {data['start']} → {data['end']} 复核　·　今日累计按复核日期归集"
 
     cards = []
@@ -2070,7 +4281,7 @@ def render_report(data):
         x = 88 + i * 482
         after = data["final_vol"][disk]
         base_free = data["start_vol"].get(disk, after)["free"]
-        delta = after["free"] - base_free
+        delta = _denoise(after["free"] - base_free)
         ratio = after["free"] / after["total"] if after.get("total") else 0
         color = "#0f766e" if delta >= 0 else "#b91c1c"
         bar = "#b91c1c" if ratio < 0.15 else ("#b45309" if ratio < 0.30 else "#14b8a6")
@@ -2142,7 +4353,7 @@ def render_report(data):
   <rect x="776" y="152" width="768" height="240" rx="20" fill="#f8fafc" stroke="#e7edf4"/>
   <text x="804" y="192" font-size="15" font-weight="800" fill="#16223a">本轮成果</text>
   <line x1="804" y1="206" x2="1516" y2="206" stroke="#eef2f7" stroke-width="1.5"/>
-  <text x="804" y="268" font-size="34" font-weight="800" fill="#0f766e">{_signed_gb(data["this_round"])}</text>
+  <text x="804" y="268" font-size="34" font-weight="800" fill="#0f766e">{_signed_gb(_denoise(data["this_round"]))}</text>
   <text x="804" y="296" font-size="13" fill="#5b6b84">本次任务净变化 GiB</text>
   <text x="1004" y="268" font-size="34" font-weight="800" fill="#16223a">{data["done"]}</text>
   <text x="1004" y="296" font-size="13" fill="#5b6b84">已完成项目</text>
@@ -2179,8 +4390,8 @@ def write_report(directory, state, *, publish=True):
     data = report_data(state, directory)
     svg = render_report(data)
     (directory / REPORT_SVG).write_text(svg, encoding="utf-8")
-    hint = (f"{data['report_date']} 今日累计净变化 {_signed_gb(data['daily'])} GiB"
-            f" · 本次任务 {_signed_gb(data['this_round'])} GiB")
+    hint = (f"{data['report_date']} 今日累计净变化 {_signed_gb(_denoise(data['daily']))} GiB"
+            f" · 本次任务 {_signed_gb(_denoise(data['this_round']))} GiB")
     html = f'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>清理成果报告</title>
 <style>html,body{{margin:0;padding:0}}body{{background:#eef2f8;min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:24px 16px 40px;font-family:"Microsoft YaHei",sans-serif}}
 .wrap{{width:1280px;max-width:100%}}.wrap img{{width:100%;height:auto;display:block;border-radius:26px;box-shadow:0 18px 50px rgba(20,32,56,.16)}}
